@@ -31,7 +31,7 @@
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `--num-data-storage-units` | int | 1 | TransferQueue SimpleStorageUnit Actor 数量 |
-| `--per-rank-fetch` | flag | False | 让每个 TP/PP rank 都并行地各自从 TransferQueue 拉一份数据，省掉 rank-0 pickle + TP/PP broadcast。跨 rank 一致性依赖 TQ sampler 的 `(partition_id, task_name, dp_rank, batch_index)` 缓存（PP/TP 不变量）。当 `rollout_routed_experts` 出现在 `data_fields` 时自动禁用（jagged NestedTensor broadcast 路径不兼容）。多卡训练推荐配合 `--num-data-storage-units >= TP world size` 使用。在 pickle 主导 `tgd_bcast_tp_time` 时有收益。 |
+| `--per-rank-fetch`（RL 兼容选项；SFT 自动选择） | flag | RL: False / Megatron SFT: True | 让每个 TP/PP rank 都并行地各自从 TransferQueue 拉一份数据，省掉 rank-0 pickle + TP/PP broadcast。跨 rank 一致性依赖 TQ sampler 的 `(partition_id, task_name, dp_rank, batch_index)` 缓存（PP/TP 不变量）。当 `rollout_routed_experts` 出现在 `data_fields` 时自动禁用（jagged NestedTensor broadcast 路径不兼容）。多卡训练推荐配合 `--num-data-storage-units >= TP world size` 使用。在 pickle 主导 `tgd_bcast_tp_time` 时有收益。 |
 | `--max-staleness` | int | 0 | TransferQueue 数据系统的最大陈旧度（0=on-policy） |
 | `--polling-mode` | bool | True | 获取 metadata 时是否使用轮询模式 |
 | `--num-iters-per-train-update` | int | 1 | 全异步流水线中每个 global batch 的迭代次数 |
@@ -42,11 +42,46 @@
 
 | 参数 | 类型 | 默认值 | 可选值 | 说明 |
 |------|------|--------|--------|------|
-| `--train-backend` | str | megatron | `megatron` | 训练后端选择 |
+| `--train-backend` | str | megatron | `megatron`, `fsdp`, `fsdp_turbo` | 训练后端选择 |
+| `--turbo-config` | str | None | YAML 路径或内联 JSON | FSDPTurbo 后端配置 |
 | `--qkv-format` | str | thd | `thd`, `bshd` | Megatron 后端的 QKV 布局。`bshd` 模式下不支持动态批处理，必须指定 `--micro-batch-size` |
 | `--megatron-to-hf-mode` | str | raw | `raw`, `bridge` | Megatron 到 HF 权重转换方式。`bridge` 使用 megatron bridge 自动转换 |
 | `--true-on-policy-mode` | flag | False | - | 是否启用真正的 on-policy 模式 |
 | `--fully-async` | flag | False | - | 是否使用全异步训练流水线 |
+
+### FSDPTurbo 配置与支持范围
+
+使用 `--train-backend fsdp_turbo --turbo-config <配置文件> --colocate` 选择该后端。当前支持离线 SFT 和同步 colocate 文本 GRPO；不支持 fully-async、hybrid、critic/reference 模型及独立 log-prob 服务入口，`--kl-coef` 必须为 `0`。
+
+Turbo 仅接受 `sft` 和 `policy_loss`。GRPO 要求 SGLang DP=1、attention-DP=1、PP=1，包括 engine group 的覆盖配置。每个 rollout 的全局样本数不能超过 `--global-batch-size`。
+
+SFT 使用可训练视觉塔时，各 rank 每个 microbatch 必须进入相同的图像/视频分支。
+
+优化器和学习率以 Turbo YAML/JSON 的 `optimizer` 为准，Megatron CLI 优化器参数不会覆盖它。显式 `warmup_steps`（包括 `0`）优先于 `warmup_ratio`。batch size 和数据路径仍通过 CLI 设置。
+
+Ulysses CP 目前仅支持 SFT。Qwen4 Exp SFT 可以组合 CP 与 `memory.chunk_loss: true`，通过 `memory.chunk_loss_size` 指定分块行数；要求 TP=1、MTP 关闭，且保持 `memory.chunk_batch: false`。`chunk_batch` 与 `chunk_loss` 是不同配置，不能用前者替代后者。
+
+全层 128-NPU SFT 脚本为 `scripts/training/sft/run-qwen3.8-flash-next-sft-fsdp-turbo-128xnpu.sh`，使用 `configs/turbo_config/qwen3_8_flash_next.yaml`。通过 `HF_CHECKPOINT` 指定模型目录、`DATA_DIR` 指定训练 parquet 所在目录；`LOAD_PATH` 用于续训，`SAVE_INTERVAL` 可覆盖默认的 5000 步保存间隔。始终开启 per-token loss。
+
+八机配方需在各节点设置 `MASTER_ADDR` 为头节点名称、`POD_NAME` 为本节点名称、`HOST_IP` 为本节点通信 IP。
+
+Turbo 使用独立的镜像标签：
+
+```bash
+docker build -f docker/Dockerfile.npu_turbo_cann92 -t relax-turbo:cann92 .
+```
+
+若通过 Makefile 选择此 Dockerfile，也需在命令行指定独立的 `ASCEND_DEV_IMAGE`，避免复用默认 NPU 镜像标签。
+
+通过 `--load` 恢复 DCP 或 legacy checkpoint 均需 `lr_scheduler.pt`，缺少该文件的旧 checkpoint 会报错。新训练使用兼容的 HF 模型目录作为 `--hf-checkpoint`，不能直接使用 DCP 目录。
+
+Turbo checkpoint 恢复模型、步数、优化器（未跳过时）和 scheduler 状态；目前不保存或恢复 Python、NumPy、PyTorch CPU 或加速器的 RNG 状态，`--no-save-rng`、`--no-load-rng` 在 Turbo 后端无效。因此，包含 dropout 等随机操作的训练不保证与连续运行精确一致。
+
+checkpoint 写入失败可重试，已完成的步目录禁止覆盖。PLE 的 HF 初始化要求索引中包含 `ngram_embedding.shard_*` 权重，不支持整表和 VP sidecar 导出。
+
+启用 Turbo 模型保存时，driver 和全部训练 rank 必须将 `--save` 挂载为同一可读写共享目录，支持跨客户端 `flock`、原子重命名和发布后的可见性；拒绝 NFS 的 `nocto`、`nolock` 和 `local_lock=all/flock`。启动时会核对发布代次，未启用保存时不创建发布锁。发布锁等待 30 秒后报错；进程退出时锁自动释放。
+
+driver 与训练 rank 使用不同 UID 时，应在启动前预置共享组可写（如 `0660`）的 `.checkpoint-publication.lock`，或配置相应的默认 ACL；仅保存目录可组写不足以保证锁文件可写打开。
 
 ---
 
@@ -54,10 +89,10 @@
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `--hf-checkpoint` | str | None | HuggingFace 模型检查点路径。用于初始化 SGLang 和提供 tokenizer。不需要包含最新的参数，只需与训练模型架构一致 |
-| `--ref-load` | str | None | 参考模型检查点路径。当 `--load` 未设置时，会作为训练的初始检查点 |
-| `--ref-ckpt-step` | int | None | 参考模型检查点的步数 |
-| `--load` | str | None | Actor 模型检查点加载路径。断点续训时指向此路径 |
+| `--hf-checkpoint` | str | None | Hugging Face 模型路径，用于提供 tokenizer、模型配置和初始化 SGLang。DPO 未设置 `--ref-load` 时，也会从此处加载冻结参考模型的权重。 |
+| `--ref-load` | str | None | 参考模型检查点路径；未设置 `--load` 时，也用于初始化训练。DPO 支持本地 Hugging Face 或原生 Megatron 检查点；省略此参数时使用 `--hf-checkpoint`。 |
+| `--ref-ckpt-step` | int | None | 从原生 Megatron 参考检查点加载的步数。默认使用检查点记录的迭代。 |
+| `--load` | str | None | 用于初始化或恢复训练的 Actor 检查点。DPO 续训时指向已保存的 DPO 检查点；从原生 SFT 检查点开始新训练时需同时设置 `--finetune`。 |
 | `--save` | str | None | 训练中模型的保存路径 |
 | `--save-interval` | int | None | 模型保存间隔（步数） |
 | `--save-hf` | str | None | Megatron 后端时保存 HuggingFace 格式模型的路径。路径可包含 `{rollout_id}` 占位符 |
@@ -68,6 +103,12 @@
 | `--checkpoint-engine-backend` | str | nccl | 检查点引擎后端 |
 | `--critic-load` | str | None | Critic 模型检查点路径。None 时等于 `--load` |
 | `--critic-save` | str | None | Critic 模型保存路径 |
+
+选中原生 Megatron 检查点后，缺失对应 iteration 目录会直接报错，不再回退到 HF 初始化。加载 DCP 前会检查分片文件是否缺失或被截断。续训需要优化器、scheduler 和 RNG 状态；有意重置时，使用 `--no-load-optim` 重置优化器与 scheduler、`--no-load-rng` 重置 RNG，或使用 `--finetune` 从原生模型权重开始新训练。这些选项不会修复损坏的分片。Megatron release 检查点仍按仅加载权重处理。从 HF 权重初始化时，请明确指定 HF 来源。
+
+原生续训仅支持当前训练运行时保存的检查点，要求 Megatron Core 和 Bridge 版本一致，且模型、检查点和优化器配置兼容。如果要保留旧检查点的训练状态，请使用保存它时的 Relax 代码版本和训练镜像续训。
+
+如果要在新版中接着训练这些权重，请先在原运行时[导出标准 Hugging Face 权重](./model-conversion.md)。启动新版训练时，将 `--hf-checkpoint` 和 `--load` 都指向导出的 HF 目录，并指定新的 `--save` 目录。新训练从第 0 步开始，重新初始化优化器、scheduler、随机数状态和数据进度。
 
 ---
 
@@ -208,7 +249,7 @@
 | `--use-dynamic-batch-size` | flag | False | 启用动态批处理。根据样本长度动态打包，使每个 micro-batch 的总 Token 数接近 `--max-tokens-per-gpu` 限制 |
 | `--max-tokens-per-gpu` | int | None | 每个 GPU 的最大 Token 数。启用动态批处理时必须设置。使用 CP 时应设为约 `max_response_len / cp_size` |
 | `--log-probs-max-tokens-per-gpu` | int | None | 计算 log probs 时每个 GPU 的最大 Token 数。None 时等于 `max-tokens-per-gpu` |
-| `--balance-data` | flag | False | 使用 `karmarkar_karp` 算法在数据并行 rank 间平衡 Token 数量。仅在 colocate 模式下可用，不支持 `--fully-async`。注意同一 Prompt 的不同响应可能被分到不同训练步 |
+| `--balance-data` | flag | False | 在静态/序列长度均衡路径上使用 `karmarkar_karp` 在数据并行 rank 间平衡 Token 数量。全异步结合 `--use-dynamic-batch-size` 时，动态 batch 路径会通过 `StreamingTokenBudgetSampler` 自动做 DP token 均衡；该 flag 可传入但不会额外改变行为。注意同一 Prompt 的不同响应可能被分到不同训练步 |
 
 ---
 
@@ -255,6 +296,33 @@
 | `--overlap-param-gather` | flag | - | reduce-scatter 与下一步 param all-gather 重叠，强制配合 `--overlap-grad-reduce`（Megatron 原生参数） |
 | `--calculate-per-token-loss` | flag | False | 按 Token 计算损失（Megatron 原生参数） |
 
+### FP16 优化器兼容默认值
+
+| 参数 | FP16 兼容 fallback | 非 FP16 的 Megatron 原生默认值 | 说明 |
+|------|--------------------|--------------------------------|------|
+| `--initial-loss-scale` | `32768` | `2**32` | 动态 loss scaling 的初始 scale |
+| `--min-loss-scale` | `1` | `1` | 动态 loss scaling 的最小 scale |
+| `--use-precision-aware-optimizer` / `--no-use-precision-aware-optimizer` | 开启 | 关闭 | 开启或关闭 TransformerEngine 精度感知优化器 |
+| `--store-param-remainders` / `--no-store-param-remainders` | 关闭 | 开启 | 控制分布式优化器是否保存参数余数 |
+
+使用动态 FP16 loss scaling（未设置 `--loss-scale`）时，Relax 会为缺省选项保留历史兼容值，并用一条
+warning 列出实际采用的 fallback。设置静态 `--loss-scale` 后，`--initial-loss-scale` 和
+`--min-loss-scale` 不再生效，因此 Relax 不会为它们补默认值、执行校验或发出 warning；两个布尔优化器选项
+缺省时仍使用 FP16 兼容值。显式传入当前生效的选项即可消除 warning。动态模式下，两个 scale 必须为大于零
+的有限值，且 `--min-loss-scale` 不能大于 `--initial-loss-scale`。非 FP16 默认值直接取自 Megatron 的
+`OptimizerConfig`。
+
+Qwen3-4B FP16 脚本会显式配置全部四项。传给脚本的额外参数会追加到训练命令末尾，因此可以覆盖脚本值而
+无需修改文件：
+
+```bash
+bash scripts/training/text/run-qwen3-4B-fp16-8xgpu.sh \
+  --initial-loss-scale 65536 \
+  --min-loss-scale 2 \
+  --no-use-precision-aware-optimizer \
+  --store-param-remainders
+```
+
 ### 优化器 Flag 兼容性
 
 | 场景 | `--use-distributed-optimizer` | `--overlap-grad-reduce` / `--overlap-param-gather` |
@@ -272,7 +340,7 @@
 
 | 参数 | 类型 | 默认值 | 可选值 | 说明 |
 |------|------|--------|--------|------|
-| `--advantage-estimator` | str | grpo | `grpo`, `gspo`, `on_policy_distillation`, `sapo` | 优势估计器。注意：OPD 现在独立于优势估计器，使用 `--opd-kl-coef > 0` 在任何估计器上启用 OPD |
+| `--advantage-estimator` | str | grpo | 由 `relax/algorithms/spec.py` 的 `ALGORITHM_SPECS` 生成，当前为 `grpo`、`score_centering`、`gspo`、`sapo`、`cispo`、`rloo`、`ppo`、`reinforce_plus_plus`、`reinforce_plus_plus_baseline` | 优势估计器。以 `--help` 为准：取值直接读注册表，新增算法无需改这张表即可出现。OPD 独立于该选项，使用 `--use-opd` 及对应 KL/loss 系数启用 |
 | `--normalize-advantages` | flag | False | - | 是否归一化优势 |
 | `--disable-grpo-std-normalization` | flag | - | - | 禁用 GRPO 标准差归一化（来自 [Dr.GRPO](https://arxiv.org/pdf/2503.20783)） |
 | `--disable-rewards-normalization` | flag | - | - | 禁用 reward 归一化 |
@@ -282,7 +350,7 @@
 
 | 参数 | 类型 | 默认值 | 可选值 | 说明 |
 |------|------|--------|--------|------|
-| `--loss-type` | str | policy_loss | `policy_loss`, `sft`, `custom_loss` | 损失类型。`policy_loss` 跑 PPO/GRPO 等 RL 训练；`sft` 跑监督微调（详见 [SFT 配置](#sft-配置)）；`custom_loss` 需配 `--custom-loss-function-path`。`sft_loss` 是 `sft` 的已弃用别名。 |
+| `--loss-type` | str | policy_loss | `policy_loss`, `sft`, `dpo`, `rm`, `custom_loss` | 训练损失。`policy_loss` 用于 PPO/GRPO 等 RL 训练；`sft` 用于监督微调；`dpo` 用于偏好优化；`rm` 用于训练奖励模型；`custom_loss` 需配 `--custom-loss-function-path`。详见 [离线训练配置](#离线训练配置)和 [DPO 训练](./dpo-training.md)。`sft_loss` 和 `sft-loss` 是 `sft` 的已弃用别名。 |
 | `--custom-loss-function-path` | str | None | - | 自定义损失函数路径 |
 | `--eps-clip` | float | 0.2 | - | PPO 裁剪范围（下界） |
 | `--eps-clip-high` | float | None | - | PPO 裁剪上界。None 时等于 `--eps-clip` |
@@ -290,13 +358,24 @@
 | `--value-clip` | float | 0.2 | - | 值函数裁剪范围 |
 | `--entropy-coef` | float | 0.0 | - | 熵损失系数 |
 
+### PPO 参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `--gamma` | float | 1.0 | PPO GAE 折扣因子 |
+| `--lambd` | float | 1.0 | PPO GAE lambda |
+| `--value-clip` | float | 0.2 | PPO Critic value loss 裁剪范围 |
+| `--use-rollout-logprobs` | flag | False | 使用 Rollout logprobs 作为 PPO 旧策略 logprobs；当前提供的 colocate 拓扑必须启用 |
+
+PPO 当前支持同步 colocate 模式，并要求在 `--resource` 中包含 `critic` 与 `advantages`。资源拓扑、checkpoint 一致性和 KL 约束详见 [PPO 训练](./ppo-training.md)。
+
 ### KL 散度相关
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `--kl-coef` | float | 0.0 | KL 惩罚系数，用于 reward shaping（在优势计算之前应用到 reward 信号）。不能与 `--kl-loss-coef` 同时非零 |
-| `--use-kl-loss` | flag | False | 是否使用 GRPO 中的 KL 损失 |
-| `--kl-loss-coef` | float | 0.0 | KL 惩罚系数，添加到最终 PPO 损失中。不能与 `--kl-coef` 同时非零 |
+| `--kl-coef` | float | 0.0 | KL 惩罚系数，用于 reward shaping。同步 PPO 会将非零值重置为 `0.0`。不能与 `--kl-loss-coef` 同时非零 |
+| `--use-kl-loss` | flag | False | 为 GRPO-like 算法启用 loss-level KL；同步 PPO 会自动禁用该选项 |
+| `--kl-loss-coef` | float | 0.0 | KL 惩罚系数，添加到最终策略损失中。不能与 `--kl-coef` 同时非零 |
 | `--kl-loss-type` | str | k1 | `k1`, `k2`, `k3`, `low_var_kl` | KL 损失类型 |
 | `--use-unbiased-kl` | flag | False | 启用无偏 KL 估计 |
 | `--ref-update-interval` | int | None | 参考模型更新间隔（Rollout 步数）。None 表示不更新参考模型 |
@@ -314,6 +393,8 @@
 |------|------|--------|------|
 | `--num-critic-only-steps` | int | 0 | 仅训练 Critic 的步数 |
 | `--critic-train-only` | flag | False | 仅训练 Critic 模型 |
+| `--critic-load` | str | None | Critic 加载的 checkpoint。None 时等于 `--load` |
+| `--critic-save` | str | None | Critic checkpoint 输出目录 |
 | `--critic-lr` | float | None | Critic 学习率。None 时等于 `--lr` |
 | `--critic-lr-warmup-iters` | int | 0 | Critic 模型线性预热的迭代数 |
 
@@ -356,26 +437,77 @@
 
 ---
 
-## SFT 配置
+## 离线训练配置
 
-以下参数仅在 `--loss-type sft` 下生效。SFT 流水线由 `SFTStreamingDataset` producer（把 packed 样本推入 TransferQueue 的 `sft_<rollout_id>` 分区）和 `MegatronTrainRayActor` consumer（训练、周期性 PPL eval、可选生成式 predict）组成。
+普通 SFT（`--loss-type sft`）、DPO（`--loss-type dpo`）和奖励模型训练（`--loss-type rm`）共用离线 producer/consumer 流水线。Producer 从 `--prompt-data` 读取数据，将批次写入 TransferQueue 的 `sft_<rollout_id>` 分区，再由 Megatron Actor 训练。共享的队列和 CPU 预取参数保留 `--sft-*` 名称。生成式预测、chunked logits 和异步预打包仍仅支持普通 SFT。
 
 ### 训练控制
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `--eval-size` | float | None | 从 `--prompt-data` 切出一份 holdout eval 集，而不是另外指定 `--eval-prompt-data`。值 <1 视为训练集的占比（例如 `0.05` → 末尾 5%）；值 ≥1 视为绝对样本数。被预留的尾部会从训练池里移除，所以训练样本和 eval 样本永不重叠。与 `--eval-prompt-data` 互斥。 |
-| `--sft-predict-interval` | int | None | 每 N 个 rollout step 在 eval 集上跑一次生成式 predict，把生成结果写到 `<save>/predict/predictions_step_<rollout_id>.jsonl`。设置该参数后会自动拉起 Rollout 角色（SGLang 必须在线）。它是 always-on 的 PPL eval（`--eval-interval`）的生成式补充。**必需**：`--save`（写到 `<save>/predict/` 下）以及至少一个 eval 数据源（`--eval-prompt-data` / `--eval-config` / `--eval-size`）。 |
+| `--eval-size` | float | None | 用于离线训练。从 `--prompt-data` 切出一份 holdout eval 集，而不是另外指定 `--eval-prompt-data`。值 <1 视为训练集的占比（例如 `0.05` → 5%）；值 ≥1 视为绝对样本数。行 ID 会用 `--seed` 随机切分一次，被预留的行会从训练池里移除，所以训练样本和 eval 样本永不重叠。与 `--eval-prompt-data` 互斥。 |
+| `--sft-predict-interval` | int | None | 仅用于语言模型 SFT。每 N 个训练 step 在 eval 集上生成回答，写入 `<save>/predict/predictions_step_<rollout_id>.jsonl`，并自动启动 Rollout 角色。需要 `--save`，以及 `--eval-prompt-data` 或 `--eval-size` 中的一个评估数据源。 |
+| `--sft-max-in-flight-steps` | int | None | 离线训练的 TransferQueue 缓冲深度，包含当前训练 step。设为正整数 N 时，会将 `--max-staleness` 设为 N − 1。 |
+| `--sft-train-data-prefetch` | flag | False | 在 CPU 工作线程上预取离线训练下一步的原始 TransferQueue 数据。需要 `--per-rank-fetch`，且至少允许两个 in-flight step；与 `--sft-async-prepack` 互斥。 |
+| `--sft-tq-timeout-minutes` | int | None | 离线 producer 等待 TransferQueue 的超时时间。默认沿用 `--distributed-timeout-minutes`；显式设置时必须为正数。 |
 
-### 流式数据集预取
+### 偏好训练
 
-SFT producer 用自己的 `PrefetchBuffer`，跟 rollout 数据源的 `--prefetch-*` 参数互相独立。
+使用 `--loss-type dpo` 进行 DPO 训练，使用 `--loss-type rm` 训练奖励模型。保持 `--task-type causal_lm`，由损失类型选择偏好训练路径。数据格式和启动示例见 [DPO 训练](./dpo-training.md)。
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `--sft-prefetch-buffer-size` | int | 256 | SFT 流式数据集 PrefetchBuffer 缓存的最大预加载样本数。设为 0 禁用预取，producer 会回退到基于 ProcessorPool 的 `asyncio.gather` 路径做 batch 级并行。 |
-| `--sft-prefetch-chunk-size` | int | 32 | 每轮派发给 SFT 预取线程池的 chunk 大小。 |
-| `--sft-prefetch-num-workers` | int | 4 | SFT PrefetchBuffer 内部用于 I/O 密集型媒体解码（视频/图像）的工作线程数。 |
+| `--preference-chosen-key` | str | chosen | 数据集中首选回答或对话的字段名。 |
+| `--preference-rejected-key` | str | rejected | 数据集中非首选回答或对话的字段名。 |
+| `--preference-max-length` | int | 1024 | 每条分支的 prompt 与 completion token 总数上限。两条分支保留相同的 prompt 后缀，且上限不能超过 `--seq-length`。 |
+| `--preference-max-completion-length` | int | 512 | 每条分支的 completion token 上限。过长回答保留开头的 token，再裁剪共享 prompt 以满足 `--preference-max-length`；此值不能超过该总长度上限。 |
+| `--dpo-beta` | float | 0.1 | 仅用于 DPO。缩放策略与参考模型的对数概率差值，必须为有限正数。 |
+| `--dpo-reference-free` | flag | False | 仅用于 DPO。显式启用 reference-free logistic DPO；参考模型配置缺失或无效时会报错，不会自动切换到此模式。 |
+
+`--global-batch-size` 按样本对计数。`--max-tokens-per-gpu` 计算两条完整分支的 token 数，因此共享 prompt 会计入两次。应用上述显式长度限制后，默认的 `--sft-oversize-strategy keep` 会保留仍超出预算的样本对，并将其单独放入一个微批次。其他策略见[超长样本处理](#超长样本处理)。偏好训练不支持 `--sft-predict-interval`、`--sft-chunked-logits` 或 `--sft-async-prepack`。
+
+### 流式数据集预取
+
+离线 producer 用自己的 `PrefetchBuffer` 预取 SFT 样本或偏好样本对，与 rollout 数据源的 `--prefetch-*` 参数互相独立。
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `--sft-prefetch-buffer-size` | int | 256 | 离线数据集 PrefetchBuffer 最多缓存的样本数或偏好样本对数。设为 0 可禁用后台预取。 |
+| `--sft-prefetch-chunk-size` | int | 32 | 每轮派发给预取线程池的样本数或偏好样本对数。 |
+| `--sft-prefetch-num-workers` | int | 4 | 离线数据集预取的工作线程数；多模态 SFT 中也用于媒体解码。 |
+
+### TransferQueue 分片 Producer
+
+`RELAX_SFT_TQ_SHARDS` 控制每个 async-prepacked SFT 训练 step 生成多少个 TransferQueue 分区。这是一个实验性环境变量，便于在不增加公开 CLI 参数的情况下对 shard 数做 A/B 测试。
+
+| 环境变量 | 类型 | 默认值 | 说明 |
+|----------|------|--------|------|
+| `RELAX_SFT_TQ_SHARDS` | int | 1 | SFT TransferQueue shard 数。小于等于 0 的值按 1 处理。 |
+
+::: warning 生效条件
+这个变量本身不会开启 prepack，仅在 SFT 自动选中 async prepack 时生效，否则 Relax 只使用一个分区。自动选择要求 Megatron 后端、NCCL、THD、至少两个在途 step（`--max-staleness >= 1` 或 `--sft-max-in-flight-steps >= 2`）、PP=1、CP=1、VPP 关闭，且无动态 CP、routing/indexer replay 和图片数据。per-rank fetch 自动开启，无需额外开关。
+:::
+
+当 `N > 1` 时，step `K` 使用从 `sft_K_shard_0_of_N` 到 `sft_K_shard_<N-1>_of_N` 的分区；原有的 `sft_K` 名称只会在 `N == 1` 时使用。Consumer 会等待所有 shard 分区就绪，然后从每个分区读取相同数量的样本。因此，`global_batch_size` 和每个 DP rank 的本地 batch（`global_batch_size / data_parallel_size`）都必须能被 `N` 整除。
+
+满足条件时，Relax 会为 train batch 启动 `N` 个远端 `_SFTBatchProducerActor`。配置的 `--sft-prefetch-num-workers` 会按每个 shard `ceil(workers / N)` 分配，且每个 shard 至少有一个 worker。Eval 仍由 coordinator 本地协调：`--eval-size` 会在每个远端 producer 内使用同一份确定性的 train/eval split，coordinator 负责渲染 holdout 样本（或 `--eval-prompt-data`）并在 eval interval 推送 `sft_eval_<step>_n<N>_<i>` 分区。
+
+遇到以下任一情况时，remote train producer 会 fallback 到本地 coordinator 路径：
+
+- Ray 未初始化。
+- 使用 `--task-type seq_cls`。
+- 设置了 `--custom-dataset-class` / `--custom-dataset-class-path`。
+- `--sft-oversize-strategy` 为 `skip` 或 `custom`，或者 `--sft-invalid-multimodal-strategy` 为 `skip`。
+
+本地 fallback 仍会把 batch 拆成 `N` 个 TransferQueue 分区，但不会创建 `N` 个远端 producer actor。日志出现 `SFT remote shard producer enabled: ... shards=N ...` 才表示 remote producer 并行已生效；fallback 路径会记录 `SFT remote shard producer disabled: ...` 及具体原因。
+
+请在 Ray 运行时环境中配置这个值，确保 producer 和 consumer 推导出相同的分区名：
+
+```yaml
+# configs/env.yaml
+env_vars:
+  RELAX_SFT_TQ_SHARDS: "2"
+```
 
 ### 超长样本处理
 
@@ -385,6 +517,22 @@ SFT producer 如何处理 tokenize + 多模态展开后长度超过单卡容量�
 |------|------|--------|--------|------|
 | `--sft-oversize-strategy` | str | keep | `skip`, `keep`, `truncate_left`, `truncate_right`, `custom` | `skip` 丢弃样本；`keep` 原样返回（可能下游 OOM）；`truncate_left` 保留末尾 `capacity` 个 token；`truncate_right` 保留开头 `capacity` 个 token；`custom` 委托给 `--sft-oversize-custom-function-path`。⚠ 直接截多模态样本可能导致 `multimodal_train_inputs` 错位——需要同时裁剪媒体输入时请用 `custom`。 |
 | `--sft-oversize-custom-function-path` | str | None | - | 在 `--sft-oversize-strategy custom` 时必填。指向一个 Python 可导入函数，签名为 `def truncate(tokens, loss_mask, capacity, idx) -> (tokens, loss_mask) \| None`。返回 `None` 等同于 `skip`。 |
+
+如果希望完整保留超过打包预算的 SFT 样本，同时跳过超过 `--seq-length` 的样本，可在训练命令中加入：
+
+```bash
+--seq-length 262144 \
+--use-dynamic-batch-size \
+--max-tokens-per-gpu 131072 \
+--sft-oversize-strategy custom \
+--sft-oversize-custom-function-path relax.engine.sft.dataset.oversize.keep_within_sequence_limit
+```
+
+该策略直接读取 `--seq-length`，无需额外环境变量。CP=1 时，展开后长度超过 131072、但不超过 262144 tokens 的样本会完整保留并单独组成微批次，更长的样本会被跳过。需要满足 `0 < max_tokens_per_gpu × context_parallel_size <= seq_length`，因为未超过打包预算的样本不会进入 oversize hook。该策略保留原始 tokens 和 loss mask，但不会降低长样本本身的显存需求。
+
+偏好训练先应用 `--preference-max-length` 和 `--preference-max-completion-length`，再使用上述选项处理超长样本对。容量按两条分支的总长度计算：`keep` 保留整对样本并单独组成一个微批次，`skip` 丢弃整对样本。
+
+使用 `truncate_left`、`truncate_right` 或 `custom` 时，Relax 会在两条分支之间分配整对样本的预算。左截断保留相同的 prompt 后缀，右截断保留每条分支的开头。自定义函数接收超出所分配容量的分支及其容量；任一分支返回 `None` 都会丢弃整对样本。处理后，若任一分支没有参与训练的回答 token、两条回答相同，或两条分支的 prompt 不同，则会报错。
 
 ::: tip 相关数据集参数
 SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--input-key`、`--label-key`、`--conversation-key-map`（sharegpt 风格数据集）、`--multimodal-keys`、`--system-prompt`、`--tool-key`。
@@ -396,9 +544,9 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `--eval-interval` | int | None | 评估间隔（Rollout 轮数） |
+| `--eval-interval` | int | None | 在线 RL 按 rollout 轮数计算评估间隔，离线训练按已完成的优化器 step 数计算。 |
 | `--eval-prompt-data` | str (列表) | None | 评估数据集，格式：`dataset_name /path/to/data.jsonl`，可指定多对 |
-| `--eval-config` | str | None | OmegaConf YAML/JSON 评估配置文件路径。设置时覆盖 `--eval-prompt-data` |
+| `--eval-config` | str | None | 在线 RL 的 OmegaConf YAML/JSON 评估配置，设置时覆盖 `--eval-prompt-data`。离线训练使用 `--eval-prompt-data` 或 `--eval-size`。 |
 | `--eval-function-path` | str | None | 评估生成函数路径。None 时使用 `--rollout-function-path` |
 | `--skip-eval-before-train` | flag | False | 是否跳过训练前的评估 |
 | `--eval-input-key` | str | None | 评估数据中输入字段的 key。None 时使用 `--input-key` |
@@ -417,10 +565,16 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 
 ## Reward 配置
 
+这些参数配置 rollout 生成样本之后的奖励计算。`--loss-type rm` 用于训练奖励模型，`--rm-type` 则选择在线 RL 使用的打分器。
+
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `--rm-type` | str | None | 内置 Reward 模型类型 |
-| `--custom-rm-path` | str | None | 自定义 Reward 函数路径。函数签名：`def custom_rm(args, sample) -> float` |
+| `--rm-type` | str | None | 内置奖励函数或服务类型，例如规则打分器 `dapo` 或 `remote_rm` |
+| `--rm-type-fallback` | str | None | 未知/缺失 Reward 类型的回退策略：`zero` 记 0 分并告警，注册名则路由到该 Reward；None 保持报错行为 |
+| `--rm-type-infer` | flag | False | 无显式类型时按注册的 label matcher 推断 Reward 类型；与显式类型冲突时告警并以显式类型优先 |
+| `--custom-rm-path` | str | None | 自定义 Reward 函数路径。单样本函数接收一个样本；batch/group 函数接收完整样本列表，并为每个样本返回一个结果。会绕过格式感知路由 |
+| `--reward-max-concurrency` | int | 64 | 每个调用方进程内同时执行的 Reward 调用数上限。一次自定义 batch/group 调用计为一个调用 |
+| `--reward-num-workers` | int | 16 | 用于执行同步 Reward 的 Ray Actor 数量。异步自定义 Reward 不使用这些 worker |
 | `--reward-key` | str | None | Reward 函数返回 dict 时提取 reward 值的 key |
 | `--eval-reward-key` | str | None | 评估时的 reward key。None 时等于 `--reward-key` |
 | `--group-rm` | flag | False | 是否对整个 group 做 Reward 计算 |
@@ -456,6 +610,8 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 
 ## 容错配置
 
+Rollout 和 ActorFwd 的局部恢复、模式默认行为、环境变量及冲突配置，见[推理服务局部自愈](./inference-recovery.md)。符合条件的训练通过现有的 `--use-fault-tolerance` 开关启用局部恢复。
+
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `--use-fault-tolerance` | flag | False | 是否启用 Rollout 期间的容错功能 |
@@ -475,7 +631,7 @@ SFT 还会用到通用的[数据配置](#数据配置)参数，特别是 `--inpu
 |------|------|--------|------|
 | `--autoscaler-config` | str | None | Autoscaler YAML 配置文件路径。设置后启用自动扩缩容，未设置则禁用。示例：`--autoscaler-config relax/utils/autoscaler/autoscaler.yaml` |
 
-Autoscaler YAML 配置详情请参见 [`relax/utils/autoscaler/autoscaler.yaml`](https://github.com/redai-infra/Relax/blob/main/relax/utils/autoscaler/autoscaler.yaml)。
+Autoscaler YAML 配置详情请参见 [`relax/utils/autoscaler/autoscaler.yaml`](https://github.com/redai-studio/Relax/blob/main/relax/utils/autoscaler/autoscaler.yaml)。
 
 ### Scale-Out 操作参数
 
@@ -483,6 +639,21 @@ Autoscaler YAML 配置详情请参见 [`relax/utils/autoscaler/autoscaler.yaml`]
 |------|------|--------|--------|------|
 | `--scale-out-timeout` | float | 300.0 | - | 所有扩容操作（引擎启动、连接、健康检查、权重同步等）的超时时间（秒） |
 | `--scale-out-partial-success-policy` | str | rollback_all | `rollback_all`, `keep_partial` | 扩容部分成功时的策略。`rollback_all` 回滚所有引擎；`keep_partial` 保留成功的引擎 |
+| `--scale-weight-sync-precheck` | bool | True | - | 扩容权重同步前跑独立 NCCL 预检查，不兼容 transport 直接 fail-closed。默认开；用 `--no-scale-weight-sync-precheck` 关闭（关闭即放弃 fail-closed 保护）。详见 [弹性 Rollout · 权重同步预检查](./elastic-rollout.md#权重同步预检查precheck) |
+
+### Precheck 环境变量
+
+下列环境变量用于调参与排障，均可不设（走默认）。运行时由 `relax/utils/env.py` 读取。
+
+| 环境变量 | 类型 | 默认值 | 说明 |
+|----------|------|--------|------|
+| `RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MIN_FREE_BYTES` | int | 536870912（512 MiB） | Stage 2 探针允许的最低空闲显存字节；低于该值返回 `INSUFFICIENT_GPU_MEMORY` 并 fail-closed。SGLang 预留 85–90% 显存，调低需谨慎（探针可能 OOM） |
+| `RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_BASE` | int | 18000 | Stage 2 探针子进程 rendezvous 端口段下限 |
+| `RELAX_SCALE_WEIGHT_SYNC_PRECHECK_PORT_MAX` | int | 20000 | Stage 2 探针子进程 rendezvous 端口段上限。**集群网络策略需放行 `[PORT_BASE, PORT_MAX]` 这段**，否则探针建连失败 → `PROBE_FAILED` |
+| `RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MAX_ATTEMPTS` | int | 2 | Stage 2 探针最大尝试次数 |
+| `RELAX_SCALE_OUT_MAX_REASON_ITEMS` | int | 3 | 扩容失败原因在 TUI / 稳定日志里展示的最大条数 |
+| `RELAX_SCALE_OUT_MAX_REASON_ITEM_LEN` | int | 120 | 单条失败原因截断长度 |
+| `RELAX_SCALE_OUT_MAX_REASON_TOTAL_LEN` | int | 512 | 失败原因总截断长度（防止原始错误信息过长） |
 
 ### Scale-In 操作参数
 
@@ -522,7 +693,6 @@ Autoscaler YAML 配置详情请参见 [`relax/utils/autoscaler/autoscaler.yaml`]
 |------|------|--------|------|
 | `--log-passrate` | flag | False | 启用 pass@n 通过率日志 |
 | `--log-multi-turn` | flag | False | 启用多轮 Rollout 信息日志 |
-| `--log-correct-samples` | flag | False | 记录正确样本 |
 | `--log-reward-category` | str | None | 记录 reward 分类统计。指定 reward dict 中的 key |
 
 ### 通知
@@ -535,15 +705,32 @@ Autoscaler YAML 配置详情请参见 [`relax/utils/autoscaler/autoscaler.yaml`]
 
 ## Router 配置
 
+Relax 使用原生 SGLang router。选择 `manual` 策略可将相关请求绑定到同一 worker，以复用 prefix/KV cache。
+
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `--use-slime-router` | flag | False | 使用 SlimeRouter 进行基于文本的路由而非 SGLang 的基于 Token 的路由 |
-| `--slime-router-middleware-paths` | str (列表) | "" | 中间件路径列表 |
-| `--slime-router-timeout` | float | None | SlimeRouter HTTP 请求超时时间（秒） |
-| `--slime-router-max-connections` | int | None | SlimeRouter HTTP 客户端最大连接数 |
-| `--slime-router-health-check-failure-threshold` | int | 3 | 连续失败多少次后标记 worker 为不健康 |
-| `--slime-router-sticky` | flag | False | 启用 sticky 粘性会话路由：将路由 key（从 `X-SMG-Routing-Key` 请求头读取）钉定到固定 worker，使同一 key 的后续请求复用该 worker 的 prefix/KV 缓存。已钉定的存活绑定不会因新增 worker 而重分配（仅当其 worker 离开健康集合时才 remap）。需配合 `--use-slime-router` |
-| `--slime-router-sticky-idle-secs` | float | 600.0 | sticky 的 key→worker 绑定空闲（未被路由）超过该秒数后淘汰，避免路由 key 基数无界导致映射表膨胀。需配合 `--slime-router-sticky` |
+| `--sglang-router-policy` | str | None | 覆盖原生路由策略，例如 `manual`、`consistent_hashing` 或 `round_robin`；未覆盖时，原生 router 默认使用 `cache_aware` |
+| `--router-assignment-mode` | str | random | `manual` 新 key 的首次分配方式：`random`、`min_load`（请求数最少）或 `min_group`（key 数最少） |
+| `--router-max-idle-secs` | int | 14400 | `manual` 的 key→worker 绑定空闲超过该秒数后淘汰 |
+| `--router-eviction-interval-secs` | int | 60 | 扫描并淘汰空闲绑定的间隔秒数 |
+
+Relax 的 CUDA 镜像提供上述原生参数和默认值。使用其他环境时，需检查已安装的 `sglang-router` 是否支持 `manual` 策略及这些参数。
+
+以下配置启用粘性路由，首次按最小负载分配 worker，并在绑定空闲 10 分钟后淘汰：
+
+```bash
+--sglang-router-policy manual \
+--router-assignment-mode min_load \
+--router-max-idle-secs 600
+```
+
+使用 `manual` 时，Relax 通过 `X-SMG-Routing-Key` 发送路由 key：Agentic Rollout 使用 session ID，普通 Rollout 使用 prompt-group index，缺少 group index 时回退到 session ID。新增 worker 不会重分配已有的健康绑定；请求不带 routing key 时，原生 `manual` 策略随机选择 worker。`consistent_hashing` 使用 session ID，但下述 P/D 阶段混用 `manual` 的情况除外；worker 集合变化时可能重分配部分 key。
+
+P/D 模式下，`--router-prefill-policy` 和 `--router-decode-policy` 分别覆盖对应阶段的全局策略。任一实际生效阶段使用 `manual` 或 `consistent_hashing` 时，Relax 都会发送 affinity key。两个阶段接收同一个 `X-SMG-Routing-Key`，因此普通 Rollout 中任一阶段使用 `manual` 时，都优先使用 prompt-group key，缺少 group index 时回退到 session ID。例如，全局设为 `consistent_hashing`、prefill 覆盖为 `manual` 时，decode 也对 group key 做哈希，同一 prompt group 内的不同 session 会共享 decode affinity。这一选择保留了 manual 的 prompt-group affinity；目前不支持 prefill 按 group、decode 按 session 分别使用独立的 key。Agentic Rollout 始终使用 session ID 作为 affinity key。通过 `--sglang-config` 定义的 P/D 拓扑同样适用。
+
+Python SlimeRouter、`--use-slime-router`、`--slime-router-*` 参数和自定义 router middleware 已移除。启动时发现旧参数会报错并提示迁移方式。请从启动脚本删除这些参数；需要粘性路由时改用上述原生参数。DeepEyes sticky 示例现比较 `manual` 与 `round_robin`，非 sticky 基线已由最小负载改为轮询策略。
+
+启用 `--use-rollout-routing-replay`（R3）时，router 必须原样透传 `return_routed_experts` 等 `/generate` 字段。仅安装 PyPI 依赖不能满足这一要求。请使用 Relax CUDA 镜像中的 patched router，或按[源码构建说明](https://github.com/redai-studio/Relax/blob/main/docker/patch/sglang-router/README.md)安装。Relax 在启动自行管理的 R3 router 前会检查受支持的构建。外部 router 也必须具备相同的 R3 能力；客户端的本地包无法验证远端安装。
 
 ---
 

@@ -1,10 +1,44 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import math
 import threading
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Union
 
 import requests
+
+
+def _sanitize_for_json(value: Any) -> Any:
+    """Recursively coerce a metric value into a JSON-serializable form.
+
+    The JSON encoder used by ``requests`` rejects non-finite floats (``inf`` /
+    ``nan``) and non-native objects such as ``torch.Tensor`` / ``numpy`` scalars,
+    causing the whole metrics batch to be dropped. This normalizes:
+
+    - ``inf`` / ``nan`` floats -> ``None`` (JSON ``null``)
+    - tensors / ndarrays / numpy scalars -> Python scalars or lists
+    - nested dicts / lists / tuples -> sanitized element-wise
+
+    Unknown objects are returned unchanged (best effort).
+    """
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _sanitize_for_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_for_json(v) for v in value]
+
+    # torch.Tensor / numpy.ndarray / numpy scalar all expose ``tolist`` which
+    # returns Python scalars or nested lists; re-sanitize to catch inf/nan.
+    tolist = getattr(value, "tolist", None)
+    if callable(tolist):
+        try:
+            return _sanitize_for_json(tolist())
+        except Exception:
+            return value
+    return value
 
 
 class MetricsClient:
@@ -22,6 +56,9 @@ class MetricsClient:
             service_url: URL of the metrics service
         """
         self.service_url = service_url.rstrip("/")
+        # Internal Ray Serve traffic must bypass external tracking proxies.
+        self._session = requests.Session()
+        self._session.trust_env = False
         self._buffer = defaultdict(list)
         self._lock = threading.Lock()
 
@@ -163,9 +200,14 @@ class MetricsClient:
             True if successful, False otherwise
         """
         try:
-            response = requests.post(
+            response = self._session.post(
                 f"{self.service_url}/log_metric",
-                json={"step": step, "metric_name": metric_name, "metric_value": metric_value, "tags": tags},
+                json={
+                    "step": step,
+                    "metric_name": metric_name,
+                    "metric_value": _sanitize_for_json(metric_value),
+                    "tags": tags,
+                },
                 timeout=5,
             )
             if response.status_code != 200:
@@ -197,9 +239,12 @@ class MetricsClient:
             True if successful, False otherwise
         """
         try:
-            response = requests.post(
+            # Nonfinite scalars sanitize to null, which the service rejects.
+            # Keep valid metrics (including skip counters) in the same batch.
+            sanitized = {name: value for name, value in _sanitize_for_json(metrics).items() if value is not None}
+            response = self._session.post(
                 f"{self.service_url}/log_metrics_batch",
-                json={"step": step, "metrics": metrics, "tags": tags},
+                json={"step": step, "metrics": sanitized, "tags": tags},
                 timeout=5,
             )
             if response.status_code != 200:
@@ -228,7 +273,7 @@ class MetricsClient:
         """
         try:
             # Then, trigger reporting
-            response = requests.post(f"{self.service_url}/report_step", json={"step": step}, timeout=10)
+            response = self._session.post(f"{self.service_url}/report_step", json={"step": step}, timeout=10)
 
             if response.status_code != 200:
                 print(f"[MetricsClient] report_step failed: HTTP {response.status_code}, response: {response.text}")
@@ -248,7 +293,7 @@ class MetricsClient:
             Dict with health status information
         """
         try:
-            response = requests.get(f"{self.service_url}/health", timeout=5)
+            response = self._session.get(f"{self.service_url}/health", timeout=5)
             if response.status_code != 200:
                 print(f"[MetricsClient] health_check failed: HTTP {response.status_code}, response: {response.text}")
                 return {"status": "error", "message": f"HTTP {response.status_code}: {response.text}"}

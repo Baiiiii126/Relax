@@ -14,9 +14,9 @@ import pybase64
 import torch
 
 from examples.deepeyes.base_env import BaseInteractionEnv
+from relax.engine.rollout.request_permit import GenerationAborted
 from relax.engine.rollout.sglang_rollout import GenerateState
-from relax.utils.data.processing_utils import _ENCODE_EXECUTOR, encode_image_for_rollout_engine
-from relax.utils.http_utils import post
+from relax.utils.data.processing_utils import encode_image_for_rollout_engine, get_encode_executor
 from relax.utils.types import Sample
 
 
@@ -104,19 +104,25 @@ def _encode_observation_for_generation(
         multimodal_inputs = process_vision_info([message], processor, use_audio_in_video=False)
         processor_output = processor(text=formatted_prompt, **multimodal_inputs)
         prompt_ids = processor_output["input_ids"][0]
+        rollout_prompt_ids = (
+            tokenizer.encode(formatted_prompt, add_special_tokens=False)
+            if isinstance(formatted_prompt, str)
+            else prompt_ids
+        )
         multimodal_train_inputs = {
             k: v for k, v in processor_output.items() if k not in ["input_ids", "attention_mask"]
         } or None
     else:
-        prompt_ids = tokenizer.encode(formatted_prompt, add_special_tokens=False)
+        prompt_ids = rollout_prompt_ids = tokenizer.encode(formatted_prompt, add_special_tokens=False)
 
     if trim_length:
         prompt_ids = prompt_ids[trim_length:]
+        rollout_prompt_ids = rollout_prompt_ids[trim_length:]
 
     image_data = []
     if multimodal_inputs and multimodal_inputs.get("images"):
         image_data = [encode_image_for_rollout_engine(img) for img in multimodal_inputs["images"]]
-    return prompt_ids, image_data, multimodal_inputs, multimodal_train_inputs
+    return prompt_ids, rollout_prompt_ids, image_data, multimodal_inputs, multimodal_train_inputs
 
 
 def _merge_multimodal_train_inputs(chunks: list[dict | None]) -> dict | None:
@@ -161,21 +167,24 @@ def _prepare_initial_inputs(sample: Sample, processor, tokenizer):
     if processor:
         processor_output = processor(text=sample.prompt, **(sample.multimodal_inputs or {}))
         prompt_ids = processor_output["input_ids"][0]
+        rollout_prompt_ids = (
+            tokenizer.encode(sample.prompt, add_special_tokens=False) if isinstance(sample.prompt, str) else prompt_ids
+        )
         init_mm_train = {k: v for k, v in processor_output.items() if k not in ["input_ids", "attention_mask"]} or None
     else:
-        prompt_ids = tokenizer.encode(sample.prompt, add_special_tokens=False)
+        prompt_ids = rollout_prompt_ids = tokenizer.encode(sample.prompt, add_special_tokens=False)
         init_mm_train = None
 
     image_data = []
     if sample.multimodal_inputs and sample.multimodal_inputs.get("images"):
         image_data = [encode_image_for_rollout_engine(img) for img in sample.multimodal_inputs["images"]]
-    return prompt_ids, image_data, init_mm_train
+    return prompt_ids, rollout_prompt_ids, image_data, init_mm_train
 
 
 async def _prepare_start_state(sample: Sample, state, args: Any, sampling_params: dict, is_resuming: bool = False):
     loop = asyncio.get_running_loop()
-    prompt_ids, image_data, init_mm_train = await loop.run_in_executor(
-        _ENCODE_EXECUTOR,
+    prompt_ids, rollout_prompt_ids, image_data, init_mm_train = await loop.run_in_executor(
+        get_encode_executor(),
         _prepare_initial_inputs,
         sample,
         state.processor,
@@ -198,6 +207,8 @@ async def _prepare_start_state(sample: Sample, state, args: Any, sampling_params
 
     if not sample.tokens:
         sample.tokens = list(prompt_ids)
+    if not sample.rollout_tokens:
+        sample.rollout_tokens = list(rollout_prompt_ids)
     response_tokens: list[int] = sample.tokens[len(prompt_ids) :] if len(sample.tokens) >= len(prompt_ids) else []
     sample.loss_mask = sample.loss_mask or []
     sample.rollout_log_probs = sample.rollout_log_probs or []
@@ -213,7 +224,9 @@ async def _prepare_start_state(sample: Sample, state, args: Any, sampling_params
     return current_image_data, response_tokens, context_budget, generation_budget, multimodal_train_inputs_buffer
 
 
-async def _run_inference_step(url: str, tokens: list[int], sampling_params: dict, image_data, tokenizer, args=None):
+async def _run_inference_step(
+    state: GenerateState, url: str, tokens: list[int], sampling_params: dict, image_data, tokenizer, args=None
+):
     payload = {
         "input_ids": tokens,
         "sampling_params": sampling_params,
@@ -224,7 +237,9 @@ async def _run_inference_step(url: str, tokens: list[int], sampling_params: dict
     if image_data:
         payload["image_data"] = image_data
 
-    output = await post(url, payload)
+    # Per-request permit: one permit == this one in-flight model request. The
+    # permit is released as soon as post() returns, before env/tool execution.
+    output = await state.post_generate(url, payload)
     response_text = output["text"]
     if "output_token_logprobs" in output["meta_info"]:
         new_tokens = [item[1] for item in output["meta_info"]["output_token_logprobs"]]
@@ -243,12 +258,18 @@ async def _process_env_step(env: BaseInteractionEnv, response_text: str, tokeniz
         result = await result
     observation, done, info = result
     if done:
-        return None, None, None, None, True, info
+        return None, None, None, None, None, True, info
 
     next_user_message = env.format_observation(observation)
     loop = asyncio.get_running_loop()
-    obs_prompt_ids, obs_image_data, obs_multimodal_inputs, obs_multimodal_train_inputs = await loop.run_in_executor(
-        _ENCODE_EXECUTOR,
+    (
+        obs_prompt_ids,
+        obs_rollout_prompt_ids,
+        obs_image_data,
+        obs_multimodal_inputs,
+        obs_multimodal_train_inputs,
+    ) = await loop.run_in_executor(
+        get_encode_executor(),
         _encode_observation_for_generation,
         tokenizer,
         processor,
@@ -261,18 +282,30 @@ async def _process_env_step(env: BaseInteractionEnv, response_text: str, tokeniz
     bos_id = tokenizer.bos_token_id
     if bos_id is not None and obs_prompt_ids and obs_prompt_ids[0] == bos_id:
         obs_prompt_ids = obs_prompt_ids[1:]
+    if bos_id is not None and obs_rollout_prompt_ids and obs_rollout_prompt_ids[0] == bos_id:
+        obs_rollout_prompt_ids = obs_rollout_prompt_ids[1:]
 
-    return obs_prompt_ids, obs_image_data, obs_multimodal_inputs, obs_multimodal_train_inputs, False, info
+    return (
+        obs_prompt_ids,
+        obs_rollout_prompt_ids,
+        obs_image_data,
+        obs_multimodal_inputs,
+        obs_multimodal_train_inputs,
+        False,
+        info,
+    )
 
 
 def _append_to_sample(
     sample: Sample,
     response_tokens: list[int],
     tokens_to_add: list[int],
+    rollout_tokens_to_add: list[int],
     logprobs: list[float],
     loss_mask_val: int,
 ) -> None:
     sample.tokens.extend(tokens_to_add)
+    sample.rollout_tokens.extend(rollout_tokens_to_add)
     response_tokens.extend(tokens_to_add)
     sample.loss_mask.extend([loss_mask_val] * len(tokens_to_add))
     sample.rollout_log_probs.extend(logprobs)
@@ -400,12 +433,7 @@ async def generate(args: Any, sample: Sample, sampling_params) -> Sample:
 
     is_resuming = sample.status == Sample.Status.ABORTED and sample.response_length > 0
 
-    if (
-        getattr(args, "partial_rollout", False)
-        and is_resuming
-        and getattr(args, "mask_offpolicy_in_partial_rollout", False)
-        and sample.response_length > 0
-    ):
+    if args.partial_rollout and is_resuming and args.mask_offpolicy_in_partial_rollout and sample.response_length > 0:
         sample.loss_mask = [0] * sample.response_length
 
     (
@@ -465,24 +493,47 @@ async def generate(args: Any, sample: Sample, sampling_params) -> Sample:
                 sample.metadata["_current_turn_response_start"] = len(response_tokens)
 
             turn_record = trace_recorder.start(
-                turn_idx, sample.tokens, cur_sampling_params, current_image_data, active_budget
+                turn_idx, sample.rollout_tokens, cur_sampling_params, current_image_data, active_budget
             )
 
             inference_start_ts = time.time()
-            (
-                response_text,
-                new_response_tokens,
-                new_response_log_probs,
-                finish_type,
-                meta_info,
-            ) = await _run_inference_step(
-                url, sample.tokens, cur_sampling_params, current_image_data, state.tokenizer, args=args
-            )
+            try:
+                (
+                    response_text,
+                    new_response_tokens,
+                    new_response_log_probs,
+                    finish_type,
+                    meta_info,
+                ) = await _run_inference_step(
+                    state,
+                    url,
+                    sample.rollout_tokens,
+                    cur_sampling_params,
+                    current_image_data,
+                    state.tokenizer,
+                    args=args,
+                )
+            except GenerationAborted:
+                # Abort was signalled before this turn's request went out. Mirror the
+                # in-flight finish_abort path: mark ABORTED, do not count this turn, and
+                # keep _current_turn_response_start so resume continues this same turn.
+                sample.status = Sample.Status.ABORTED
+                stop_reason = "finish_abort"
+                turns_executed = turn_idx
+                rollout_traces.append(turn_record)
+                break
             inference_end_ts = time.time()
             trace_recorder.record_inference_output(
                 response_text, finish_type, max(0.0, inference_end_ts - inference_start_ts)
             )
-            _append_to_sample(sample, response_tokens, new_response_tokens, new_response_log_probs, loss_mask_val=1)
+            _append_to_sample(
+                sample,
+                response_tokens,
+                new_response_tokens,
+                new_response_tokens,
+                new_response_log_probs,
+                loss_mask_val=1,
+            )
             context_budget = _update_budget(context_budget, len(new_response_tokens))
             generation_budget = _update_budget(generation_budget, len(new_response_tokens))
 
@@ -508,6 +559,7 @@ async def generate(args: Any, sample: Sample, sampling_params) -> Sample:
             env_start_ts = time.time()
             (
                 obs_prompt_ids,
+                obs_rollout_prompt_ids,
                 obs_image_data,
                 obs_multimodal_inputs,
                 obs_multimodal_train_inputs,
@@ -531,7 +583,14 @@ async def generate(args: Any, sample: Sample, sampling_params) -> Sample:
                 break
 
             obs_log_probs = [0.0] * len(obs_prompt_ids)
-            _append_to_sample(sample, response_tokens, obs_prompt_ids, obs_log_probs, loss_mask_val=0)
+            _append_to_sample(
+                sample,
+                response_tokens,
+                obs_prompt_ids,
+                obs_rollout_prompt_ids,
+                obs_log_probs,
+                loss_mask_val=0,
+            )
             context_budget = _update_budget(context_budget, len(obs_prompt_ids))
             sample.metadata.pop("_current_turn_response_start", None)
 
@@ -571,3 +630,9 @@ async def generate(args: Any, sample: Sample, sampling_params) -> Sample:
             env.close()
         except Exception:
             pass
+
+
+# Opt-in: this custom rollout manages its own per-request inference permits
+# (via state.post_generate per turn), so generate_and_rm must NOT wrap it in the
+# session-level lock. See docs/{zh,en}/guide/customize-training.md.
+generate.manages_inference_permit = True

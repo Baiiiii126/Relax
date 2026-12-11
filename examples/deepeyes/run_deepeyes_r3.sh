@@ -18,9 +18,6 @@ if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
 fi
 source "${MODEL_CONFIG_DIR}/qwen3-vl-30B-A3B.sh"
 
-# TODO: remove this after
-cp examples/deepeyes/qwen_vl.py /sgl-workspace/sglang/python/sglang/srt/multimodal/processors/qwen_vl.py
-
 ###############################################################################
 #                                    DIRS                                     #
 ###############################################################################
@@ -101,7 +98,6 @@ ROLLOUT_ARGS=(
 
 ROUTING_REPLAY_ARGS=(
     --use-rollout-routing-replay
-    --use-slime-router
 )
 
 ###############################################################################

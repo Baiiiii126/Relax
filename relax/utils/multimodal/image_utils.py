@@ -1,20 +1,36 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import base64
+import errno
 import math
-import os
+import time
 import urllib.parse
 from io import BytesIO
 from typing import Any, ByteString, Dict, Optional, Tuple, Union
 
 import numpy as np
 import requests
-from PIL import Image
+from PIL import Image, ImageFile
+
+from relax.utils.env import Envs
+from relax.utils.logging_utils import get_logger
 
 from .config import MultimodalConfig, get_image_max_token_num, get_image_min_token_num, get_image_resize_scale_factor
+from .media_bundle import read_bundle_image_bytes
 
+
+logger = get_logger(__name__)
 
 SPATIAL_MERGE_SIZE = 2
+QWEN_VL_MAX_ASPECT_RATIO = 200
+QWEN_VL_SAFE_ASPECT_RATIO = 199
+_LOCAL_IMAGE_READ_ATTEMPTS = 3
+_LOCAL_IMAGE_READ_BACKOFF_S = 0.2
+_LOCAL_IMAGE_RETRY_ERRNOS = {errno.EAGAIN, errno.EIO, errno.ESTALE, errno.ETIMEDOUT}
+
+
+ImageFile.LOAD_TRUNCATED_IMAGES = True
+
 
 ImageInput = Union[
     Image.Image,
@@ -22,6 +38,30 @@ ImageInput = Union[
     ByteString,
     str,
 ]
+
+
+def resize_qwen_vl_extreme_aspect_ratio(image: Image.Image) -> Image.Image:
+    """Resize images that exceed Qwen-VL's hard aspect-ratio limit.
+
+    Qwen-VL processors reject images whose long-to-short-side ratio is greater
+    than 200 before their normal pixel and patch-alignment resize runs. Expand
+    only the short side to keep the long-side pixels intact; Qwen's processor
+    remains responsible for its checkpoint-specific pixel and patch limits.
+    """
+    height, width = image.height, image.width
+    short_side = max(min(height, width), 1)
+    aspect_ratio = max(height, width) / short_side
+    if aspect_ratio <= QWEN_VL_MAX_ASPECT_RATIO:
+        return image
+
+    target_short_side = math.ceil(max(height, width) / QWEN_VL_SAFE_ASPECT_RATIO)
+    if height > width:
+        target_height = height
+        target_width = target_short_side
+    else:
+        target_width = width
+        target_height = target_short_side
+    return image.resize((target_width, target_height), Image.LANCZOS)
 
 
 def get_resize_height_width(
@@ -124,10 +164,12 @@ def to_rgb(pil_image: Image.Image) -> Image.Image:
 
 
 def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
-    """Load an image from a local path or HTTP(S) URL.
+    """Load an image from a file, URL, or mounted WDM media bundle.
+
+    Retry transient local filesystem errors while opening or decoding an image.
 
     Parameters
-    - image: Local filesystem path, `file://` URI, or HTTP(S) URL.
+    - image: Local filesystem path, `file://` URI, HTTP(S) URL, or `wdm-bundle://` URI.
     - **kwargs: Ignored, present for forward compatibility.
 
     Returns
@@ -143,18 +185,52 @@ def load_image_from_path(image: str, **kwargs: Any) -> Image.Image:
         return image_obj
 
     if image.startswith(("http://", "https://")):
-        with requests.get(image, stream=True) as response:
-            response.raise_for_status()
-            with BytesIO(response.content) as bio:
-                image_obj = Image.open(bio)
-                image_obj.load()
+        # Read per call rather than at import: a Ray worker's runtime_env is
+        # applied to the process, and reading here keeps the knob tunable
+        # regardless of when this module first got imported.
+        attempts = max(1, Envs.ROLLOUT_IMAGE_FETCH_ATTEMPTS)
+        backoff = Envs.ROLLOUT_IMAGE_FETCH_BACKOFF_S
+        last_exc: Optional[Exception] = None
+        for attempt in range(attempts):
+            try:
+                with requests.get(image, stream=True, timeout=Envs.ROLLOUT_IMAGE_FETCH_TIMEOUT_S) as response:
+                    response.raise_for_status()
+                    with BytesIO(response.content) as bio:
+                        image_obj = Image.open(bio)
+                        image_obj.load()  # force pixel read before bio/response close (Image.open is lazy)
+                break
+            except Exception as exc:  # transient network / HTTP — retry with backoff
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    time.sleep(backoff * (attempt + 1))
+        else:
+            raise last_exc
     else:
+        is_bundle = image.startswith("wdm-bundle://")
         if image.startswith("file://"):
             image = image[7:]
-        assert os.path.exists(image), f"Image path {image} does not exist."
-        with open(image, "rb") as f:
-            image_obj = Image.open(f)
-            image_obj.load()
+        # Open directly so a failing filesystem stat cannot hide its errno.
+        for attempt in range(_LOCAL_IMAGE_READ_ATTEMPTS):
+            image_obj = None
+            try:
+                if is_bundle:
+                    return load_image_from_bytes(read_bundle_image_bytes(image), **kwargs)
+                try:
+                    f = open(image, "rb")
+                except (FileNotFoundError, NotADirectoryError) as exc:
+                    raise AssertionError(f"Image path {image} does not exist.") from exc
+                with f:
+                    image_obj = Image.open(f)
+                    image_obj.load()
+                break
+            except OSError as exc:
+                if image_obj is not None:
+                    image_obj.close()
+                if exc.errno not in _LOCAL_IMAGE_RETRY_ERRNOS or attempt + 1 == _LOCAL_IMAGE_READ_ATTEMPTS:
+                    raise
+                delay = _LOCAL_IMAGE_READ_BACKOFF_S * (attempt + 1)
+                logger.warning("Retrying local image read in %.1fs after %s: %s", delay, exc, image)
+                time.sleep(delay)
 
     return image_obj
 
@@ -221,6 +297,8 @@ def load_image(image: ImageInput, **kwargs: Any) -> Image.Image:
         raw = image.get("bytes")
         if isinstance(raw, (bytes, bytearray)):
             return load_image_from_bytes(bytes(raw), **kwargs)
+        if isinstance(raw, str):
+            return load_image_from_bytes(base64.b64decode(raw), **kwargs)
         b64 = image.get("base64")
         if isinstance(b64, str):
             return load_image_from_bytes(base64.b64decode(b64), **kwargs)

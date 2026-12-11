@@ -1,20 +1,145 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+from argparse import Namespace
 from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from megatron.core import mpu
+
+
+try:
+    from megatron.core import mpu
+except ModuleNotFoundError as exc:
+    if exc.name not in {"megatron", "megatron.core"}:
+        raise
+    mpu = None
+
+from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
+from relax.utils.logging_utils import get_logger
+from relax.utils.reloadable_process_group import ReloadableProcessGroup
+
+
+logger = get_logger(__name__)
+
+
+def warmup_pipeline_process_group() -> None:
+    """Initialize a reloaded PP NCCL communicator before its first batched
+    P2P."""
+    pp_group = mpu.get_pipeline_model_parallel_group()
+    if isinstance(pp_group, ReloadableProcessGroup):
+        if pp_group.group is None:
+            raise RuntimeError("PP group warmup requires a reloaded pipeline-parallel process group")
+        pp_group = pp_group.group
+    if dist.get_backend(pp_group) != "nccl":
+        return
+    dist.barrier(group=pp_group, device_ids=[torch.cuda.current_device()])
+
+
+def warmup_static_cp_forward_neighbor_p2p() -> None:
+    """Preconnect the static CP neighbors used by DSV4 CSA forward.
+
+    Relax destroys and recreates NCCL process groups between colocated phases.
+    The first DSV4 CSA forward after a wake-up then becomes the first operation
+    to exercise the CP group's neighbor P2P transports.  Run the same
+    ``irecv(left) + isend(right)`` batch once on a one-element tensor so a
+    transport setup failure is isolated to wake-up rather than a model layer.
+
+    The caller is responsible for restricting this diagnostic to DSV4 static
+    CP.  All ranks in the static CP group must call the function together.
+    """
+    cp_group = mpu.get_context_parallel_group()
+    if isinstance(cp_group, ReloadableProcessGroup):
+        if cp_group.group is None:
+            raise RuntimeError("DSV4 CP P2P warmup requires a reloaded context-parallel process group")
+        cp_group = cp_group.group
+    cp_rank = dist.get_rank(cp_group)
+    cp_size = dist.get_world_size(cp_group)
+    if cp_size <= 1:
+        raise RuntimeError("DSV4 CP P2P warmup requires context_parallel_size > 1")
+
+    global_rank = dist.get_rank()
+    pp_rank = mpu.get_pipeline_model_parallel_rank()
+    device = torch.cuda.current_device()
+    send_buffer = torch.zeros(1, dtype=torch.int32, device=device)
+    recv_buffer = torch.empty_like(send_buffer)
+
+    logger.info(
+        "[debug][dsv4-cp-p2p-warmup] enter global_rank=%s pp_rank=%s cp_rank=%s/%s",
+        global_rank,
+        pp_rank,
+        cp_rank,
+        cp_size,
+    )
+    dist.barrier(group=cp_group, device_ids=[device])
+    torch.cuda.synchronize(device)
+    logger.info(
+        "[debug][dsv4-cp-p2p-warmup] phase=forward_p2p_enter global_rank=%s pp_rank=%s cp_rank=%s/%s",
+        global_rank,
+        pp_rank,
+        cp_rank,
+        cp_size,
+    )
+
+    ops: list[dist.P2POp] = []
+    if cp_rank > 0:
+        ops.append(
+            dist.P2POp(
+                dist.irecv,
+                recv_buffer,
+                group=cp_group,
+                group_peer=cp_rank - 1,
+            )
+        )
+    if cp_rank + 1 < cp_size:
+        ops.append(
+            dist.P2POp(
+                dist.isend,
+                send_buffer,
+                group=cp_group,
+                group_peer=cp_rank + 1,
+            )
+        )
+
+    for request in dist.batch_isend_irecv(ops):
+        request.wait()
+    torch.cuda.synchronize(device)
+    logger.info(
+        "[debug][dsv4-cp-p2p-warmup] phase=forward_p2p_done global_rank=%s pp_rank=%s cp_rank=%s/%s",
+        global_rank,
+        pp_rank,
+        cp_rank,
+        cp_size,
+    )
+    dist.barrier(group=cp_group, device_ids=[device])
+    torch.cuda.synchronize(device)
+    logger.info(
+        "[debug][dsv4-cp-p2p-warmup] done global_rank=%s pp_rank=%s cp_rank=%s/%s",
+        global_rank,
+        pp_rank,
+        cp_rank,
+        cp_size,
+    )
+
+
+def needs_unsplit_forward(args: Namespace, has_mm_inputs: bool = False) -> bool:
+    """Whether the model packs its own VL inputs and splits them across CP
+    ranks."""
+    return not getattr(args, "multimodal_input_packer_path", None) and (
+        has_mm_inputs or getattr(args, "is_vl_model", False) or getattr(args, "uses_unsplit_forward", False)
+    )
 
 
 def maybe_padded_total_lengths(
     total_lengths: list[int],
     qkv_format: str,
     is_vl_model: bool,
+    args: Namespace | None = None,
 ) -> list[int] | None:
-    """Per-sample tp*cp*2 padded lengths for the bridge VL+CP+thd path.
+    """Per-sample physical document lengths for the bridge VL+CP+thd path.
 
     Bridge's `preprocess_packed_seqs` (Qwen3-VL et al.) pads each sample to a
-    multiple of `tp*cp*2` before zigzag-splitting along CP, so the local logits
+    multiple of the document alignment before zigzag-splitting along CP, so the local logits
     returned by the bridge index per-sample chunks at `padded_len // (2*cp)`.
     Relax helpers that re-derive those chunks must agree.
 
@@ -25,8 +150,8 @@ def maybe_padded_total_lengths(
     if not (is_vl_model and cp_size > 1 and qkv_format == "thd"):
         return None
     tp_size = mpu.get_tensor_model_parallel_world_size()
-    align = tp_size * cp_size * 2
-    return [(t + align - 1) // align * align for t in total_lengths]
+    align = vl_cp_document_alignment(args, tp_size, cp_size)
+    return [padded_document_length(t, align) for t in total_lengths]
 
 
 def get_logits_and_tokens_offset_with_cp(
@@ -80,6 +205,41 @@ def get_logits_and_tokens_offset_with_cp(
     return chunk_size, (chunk_0, chunk_1), (logits_0, logits_1), (token_0, token_1)
 
 
+def _slice_loss_mask_with_cp(
+    loss_mask: torch.Tensor,
+    total_length: int,
+    response_length: int,
+    qkv_format: str,
+    max_seq_len: int | None,
+    padded_total_length: int | None,
+    dynamic_cp_size: int | None,
+    dynamic_cp_rank: int | None,
+) -> torch.Tensor:
+    """Slice a response mask in the coordinate system used by CP log-probs.
+
+    RL masks are target-token aligned, while SFT masks have already been
+    shifted to predictor coordinates by ``align_loss_mask_for_sft``. CP log-
+    probs are ordered by target token in both the zigzag and allgather-
+    redistributed paths, so SFT must slice its mask with the matching
+    predictor/logit offsets.
+    """
+    prompt_length = total_length - response_length
+    _, _, logits_offsets, token_offsets = get_logits_and_tokens_offset_with_cp(
+        total_length,
+        response_length,
+        qkv_format,
+        max_seq_len,
+        padded_total_length,
+        dynamic_cp_size=dynamic_cp_size,
+        dynamic_cp_rank=dynamic_cp_rank,
+    )
+    if response_length == total_length:
+        mask_offsets = logits_offsets
+    else:
+        mask_offsets = tuple((start - prompt_length, end - prompt_length) for start, end in token_offsets)
+    return torch.cat([loss_mask[start:end] for start, end in mask_offsets], dim=0)
+
+
 def get_sum_of_sample_mean(
     total_lengths: list[int],
     response_lengths: list[int],
@@ -90,16 +250,24 @@ def get_sum_of_sample_mean(
     padded_total_lengths: list[int] | None = None,
     dynamic_cp_size: int | None = None,
     dynamic_cp_rank: int | None = None,
+    sample_denoms: list[int] | None = None,
 ) -> Callable[[torch.Tensor], torch.Tensor]:
     """Calculate correct sample mean for CP."""
+    if not calculate_per_token_loss:
+        if sample_denoms is None:
+            sample_denoms = torch.stack([loss_mask.sum() for loss_mask in loss_masks])
+        else:
+            sample_denoms = torch.as_tensor(sample_denoms, device=loss_masks[0].device)
     cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
     if cp_size == 1:
 
         def sum_of_sample_mean(x: torch.Tensor) -> torch.Tensor:
             return sum(
                 [
-                    (x_i * loss_mask_i).sum() / torch.clamp_min(loss_mask_i.sum(), 1)
-                    for x_i, loss_mask_i in zip(x.split(response_lengths, dim=0), loss_masks, strict=False)
+                    (x_i * loss_mask_i).sum() / torch.clamp_min(denom, 1)
+                    for x_i, loss_mask_i, denom in zip(
+                        x.split(response_lengths, dim=0), loss_masks, sample_denoms, strict=False
+                    )
                 ]
             )
 
@@ -120,27 +288,25 @@ def get_sum_of_sample_mean(
         ):
             max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
             padded_total_length = padded_total_lengths[i] if padded_total_lengths is not None else None
-            prompt_length = total_length - response_length
-            _, _, _, tokens_offset = get_logits_and_tokens_offset_with_cp(
+            chunked_loss_mask = _slice_loss_mask_with_cp(
+                loss_mask,
                 total_length,
                 response_length,
                 qkv_format,
                 max_seq_len,
                 padded_total_length,
-                dynamic_cp_size=dynamic_cp_size,
-                dynamic_cp_rank=dynamic_cp_rank,
+                dynamic_cp_size,
+                dynamic_cp_rank,
             )
-            loss_mask_0 = loss_mask[tokens_offset[0][0] - prompt_length : tokens_offset[0][1] - prompt_length]
-            loss_mask_1 = loss_mask[tokens_offset[1][0] - prompt_length : tokens_offset[1][1] - prompt_length]
-            chunked_loss_masks.append(torch.cat([loss_mask_0, loss_mask_1], dim=0))
+            chunked_loss_masks.append(chunked_loss_mask)
             cp_chunk_lengths.append(chunked_loss_masks[i].size(0))
 
         def sum_of_sample_mean(x: torch.Tensor) -> torch.Tensor:
             return sum(
                 [
-                    (x_i * chunked_loss_mask).sum() / torch.clamp_min(loss_mask.sum(), 1)
-                    for x_i, chunked_loss_mask, loss_mask in zip(
-                        x.split(cp_chunk_lengths, dim=0), chunked_loss_masks, loss_masks, strict=False
+                    (x_i * chunked_loss_mask).sum() / torch.clamp_min(denom, 1)
+                    for x_i, chunked_loss_mask, denom in zip(
+                        x.split(cp_chunk_lengths, dim=0), chunked_loss_masks, sample_denoms, strict=False
                     )
                 ]
             )
@@ -156,6 +322,66 @@ def get_sum_of_sample_mean(
             )
 
     return sum_of_sample_mean if not calculate_per_token_loss else sum_of_token
+
+
+def get_cp_local_loss_masks(
+    total_lengths: list[int],
+    response_lengths: list[int],
+    loss_masks: list[torch.Tensor],
+    qkv_format: str = "thd",
+    max_seq_lens: list[int] | None = None,
+    padded_total_lengths: list[int] | None = None,
+    dynamic_cp_size: int | None = None,
+    dynamic_cp_rank: int | None = None,
+) -> list[torch.Tensor]:
+    """Return response masks in the same CP-local order as token losses."""
+    cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
+    if cp_size == 1:
+        return loss_masks
+
+    local_masks: list[torch.Tensor] = []
+    for i, (total_length, response_length, loss_mask) in enumerate(
+        zip(total_lengths, response_lengths, loss_masks, strict=False)
+    ):
+        max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
+        padded_total_length = padded_total_lengths[i] if padded_total_lengths is not None else None
+        chunked_loss_mask = _slice_loss_mask_with_cp(
+            loss_mask,
+            total_length,
+            response_length,
+            qkv_format,
+            max_seq_len,
+            padded_total_length,
+            dynamic_cp_size,
+            dynamic_cp_rank,
+        )
+        local_masks.append(chunked_loss_mask)
+
+    return local_masks
+
+
+def get_cp_local_mask_sums(
+    total_lengths: list[int],
+    response_lengths: list[int],
+    loss_masks: list[torch.Tensor],
+    qkv_format: str = "thd",
+    max_seq_lens: list[int] | None = None,
+    padded_total_lengths: list[int] | None = None,
+    dynamic_cp_size: int | None = None,
+    dynamic_cp_rank: int | None = None,
+) -> torch.Tensor:
+    """Return each row's loss-contributing token count on this CP rank."""
+    masks = get_cp_local_loss_masks(
+        total_lengths,
+        response_lengths,
+        loss_masks,
+        qkv_format,
+        max_seq_lens,
+        padded_total_lengths,
+        dynamic_cp_size,
+        dynamic_cp_rank,
+    )
+    return torch.stack([mask.sum() for mask in masks])
 
 
 def get_cp_local_num_tokens(
@@ -182,40 +408,21 @@ def get_cp_local_num_tokens(
     ``* cp_size`` on the loss/metric — a coupling that only cancels when CP is
     uniform across the step.
 
-    For ``cp_size == 1`` this reduces to the total number of unmasked tokens
-    (preserving the historical per-sample ``clamp_min(., 1)``).
+    For ``cp_size == 1`` this is exactly the total number of unmasked tokens.
+    Empty responses contribute zero, rather than being counted as one token; this
+    matches the CP-partitioned path and the global-valid-token loss definition.
     """
-    cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
-    if cp_size == 1:
-        return sum([torch.clamp_min(loss_mask.sum(), 1) for loss_mask in loss_masks])
-
-    # cp_size > 1: mirror the chunk slicing done in get_sum_of_sample_mean so the
-    # counted tokens exactly match the ones sum_of_token contributes on this rank.
-    total: torch.Tensor | None = None
-    for i, (total_length, response_length, loss_mask) in enumerate(
-        zip(total_lengths, response_lengths, loss_masks, strict=False)
-    ):
-        max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
-        padded_total_length = padded_total_lengths[i] if padded_total_lengths is not None else None
-        prompt_length = total_length - response_length
-        _, _, _, tokens_offset = get_logits_and_tokens_offset_with_cp(
-            total_length,
-            response_length,
-            qkv_format,
-            max_seq_len,
-            padded_total_length,
-            dynamic_cp_size=dynamic_cp_size,
-            dynamic_cp_rank=dynamic_cp_rank,
-        )
-        loss_mask_0 = loss_mask[tokens_offset[0][0] - prompt_length : tokens_offset[0][1] - prompt_length]
-        loss_mask_1 = loss_mask[tokens_offset[1][0] - prompt_length : tokens_offset[1][1] - prompt_length]
-        chunk_count = loss_mask_0.sum() + loss_mask_1.sum()
-        total = chunk_count if total is None else total + chunk_count
-
-    if total is None:
-        # No samples on this rank: mirror the empty-sum behaviour of cp_size == 1.
-        return sum([loss_mask.sum() for loss_mask in loss_masks])
-    return total
+    local_mask_sums = get_cp_local_mask_sums(
+        total_lengths,
+        response_lengths,
+        loss_masks,
+        qkv_format,
+        max_seq_lens,
+        padded_total_lengths,
+        dynamic_cp_size,
+        dynamic_cp_rank,
+    )
+    return local_mask_sums.sum().to(torch.int)
 
 
 def all_gather_with_cp(
@@ -286,6 +493,27 @@ def all_gather_with_cp(
     assert full_tensor.shape[0] == response_length, f"Expected {response_length}, got {full_tensor.shape}"
     full_tensor = dist.nn.all_reduce(full_tensor, group=cp_group)
     return full_tensor
+
+
+def slice_bshd_contiguous_cp(
+    tensor: torch.Tensor,
+    pad_value: int | float,
+    max_seq_len: int,
+    *,
+    cp_size: int,
+    cp_rank: int,
+) -> torch.Tensor:
+    """Pad one BSHD sample and select its contiguous CP slice without global
+    process-group state."""
+    if cp_size < 1 or not 0 <= cp_rank < cp_size:
+        raise ValueError(f"Invalid contiguous CP rank/size: {cp_rank}/{cp_size}.")
+    if max_seq_len < tensor.size(0) or max_seq_len % cp_size:
+        raise ValueError("BSHD contiguous CP requires a padded length covering the sample and divisible by CP size.")
+    if tensor.size(0) < max_seq_len:
+        padding = (0, 0) * (tensor.dim() - 1) + (0, max_seq_len - tensor.size(0))
+        tensor = F.pad(tensor, padding, value=pad_value)
+    local_length = max_seq_len // cp_size
+    return tensor.narrow(0, cp_rank * local_length, local_length)
 
 
 def slice_with_cp(
@@ -445,6 +673,10 @@ def dynamic_cp_split_data(batch: dict, max_tokens_per_gpu: int) -> int:
     num_sub = static_cp_size // dynamic_cp_size
     sub_idx = static_cp_rank // dynamic_cp_size
     partitions = get_seqlen_balanced_partitions(total_lengths, num_sub, equal_size=False)
+    # The partitioner returns the heaviest group first. Rotate physical owners
+    # between microbatches, preserving the same assignment across all DP/TP peers.
+    shift = batch.get("micro_batch_index", 0) % num_sub
+    partitions = partitions[shift:] + partitions[:shift]
     selected = partitions[sub_idx]
     for key, val in list(batch.items()):
         if isinstance(val, (list, tuple)) and len(val) == num_samples:
@@ -586,3 +818,122 @@ def dynamic_cp_merge_output(
             new_result[key] = values
         merged.append(new_result)
     return merged
+
+
+def gdn_reassemble_full(
+    gathered: list[torch.Tensor],
+    cu_seqlens: torch.Tensor | list[int],
+    cp_size: int,
+) -> torch.Tensor:
+    """Reassemble per-CP-rank zig-zag shards into the full sequential sequence.
+
+    ``gathered[r]`` is rank ``r``'s local activation ``[s_local, b, C]``. Each
+    sample is split across CP by :func:`slice_with_cp`: rank ``r`` holds chunk
+    ``r`` and chunk ``2*cp-1-r`` (each of size ``chunk_size``). This reassembles,
+    per sample, the sequential chunk order ``[0, 1, ..., 2*cp-1]``. Pure (no
+    collectives) so it is unit-testable. Returns ``[s_full, b, C]``.
+
+    Inverse of taking, per rank, :func:`gdn_cp_slice`.
+
+    ``cu_seqlens`` are the full (x cp) per-sample boundaries. Pass a **Python
+    ``list[int]``** on the hot path (precomputed once per micro-batch) to avoid a
+    per-layer ``.tolist()`` device sync; a device tensor is also accepted (host
+    sync) for standalone/unit-test use.
+    """
+    cu = cu_seqlens if isinstance(cu_seqlens, list) else cu_seqlens.tolist()
+    local_cu = [c // cp_size for c in cu]
+    pieces: list[torch.Tensor] = []
+    for i in range(len(local_cu) - 1):
+        lo, hi = local_cu[i], local_cu[i + 1]
+        cs = (hi - lo) // 2  # per-rank chunk_size (each rank holds 2 chunks)
+        first_halves = [gathered[r][lo : lo + cs] for r in range(cp_size)]  # chunks 0..cp-1
+        second_halves = [gathered[r][lo + cs : hi] for r in range(cp_size)][::-1]  # chunks cp..2cp-1
+        pieces.extend(first_halves + second_halves)
+    return torch.cat(pieces, dim=0)
+
+
+def gdn_cp_slice(
+    full: torch.Tensor,
+    cu_seqlens: torch.Tensor | list[int],
+    cp_size: int,
+    cp_rank: int,
+) -> torch.Tensor:
+    """Slice this CP rank's zig-zag shard out of the full sequential sequence.
+
+    Inverse of :func:`gdn_reassemble_full` for one rank: given the full
+    ``[s_full, b, X]`` (sequential order), return this rank's shard
+    ``[s_local, b, X]`` = per sample ``[chunk_r, chunk_{2cp-1-r}]``, matching
+    :func:`slice_with_cp`. Plain indexing + cat, so autograd scatters the grad
+    back into the correct full-sequence positions.
+
+    ``cu_seqlens`` are the full per-sample boundaries. Pass a **Python
+    ``list[int]``** on the hot path (precomputed once per micro-batch) to avoid a
+    per-layer ``.tolist()`` device sync; a device tensor is also accepted.
+    """
+    full_cu = cu_seqlens if isinstance(cu_seqlens, list) else cu_seqlens.tolist()
+    pieces: list[torch.Tensor] = []
+    for i in range(len(full_cu) - 1):
+        flo, fhi = full_cu[i], full_cu[i + 1]
+        cs = (fhi - flo) // (2 * cp_size)
+        c1 = full[flo + cp_rank * cs : flo + (cp_rank + 1) * cs]
+        c2 = full[flo + (2 * cp_size - cp_rank - 1) * cs : flo + (2 * cp_size - cp_rank) * cs]
+        pieces.append(c1)
+        pieces.append(c2)
+    return torch.cat(pieces, dim=0)
+
+
+class _AllGatherFullSequence(torch.autograd.Function):
+    """All-gather each CP rank's shard into the full sequence; backward reduce-
+    scatters (sums) the gradient.
+
+    The GDN all-gather path is **not** a fully-duplicated computation: after the
+    duplicated recurrent scan on the full sequence, each rank slices back *its
+    own* zig-zag shard (:func:`gdn_cp_slice`) for the output projection, so every
+    rank's downstream loss is different. Because the scan is causal/recurrent,
+    rank ``r``'s output positions depend on input positions owned by *other* CP
+    ranks, and — symmetrically — rank ``r``'s input positions receive gradient
+    from *other* ranks' output losses. The correct grad for a full-sequence
+    position is therefore the **sum** over all CP ranks of each rank's local
+    backward, scattered back to the owning rank: exactly ``reduce_scatter(sum)``.
+
+    (A plain ``grads[rank]`` backward — correct only when the post-gather compute
+    is duplicated *and* the loss is identical on every rank — would silently drop
+    these cross-rank contributions and corrupt training gradients.)
+    """
+
+    @staticmethod
+    def forward(ctx, x, group):
+        ctx.group = group
+        ctx.rank = dist.get_rank(group=group)
+        ctx.world_size = dist.get_world_size(group=group)
+        out = [torch.empty_like(x) for _ in range(ctx.world_size)]
+        dist.all_gather(out, x.contiguous(), group=group)
+        return tuple(out)
+
+    @staticmethod
+    def backward(ctx, *grads):
+        # grads[m] = dL_local/d(gathered[m]); sum across ranks and keep this
+        # rank's slot: out = sum_k grads[this_rank](on rank k) = full input grad.
+        template = next((g for g in grads if g is not None), None)
+        grad_list = [torch.zeros_like(template) if g is None else g.contiguous() for g in grads]
+        out = torch.empty_like(grad_list[ctx.rank])
+        dist.reduce_scatter(out, grad_list, group=ctx.group)
+        return out, None
+
+
+def gdn_cp_gather_full(
+    qkvzba: torch.Tensor,
+    cu_seqlens: torch.Tensor | list[int],
+    cp_size: int,
+    cp_group: dist.ProcessGroup,
+) -> torch.Tensor:
+    """Gather the per-CP-rank zig-zag shards into the full sequential sequence.
+
+    All-gathers every rank's local activation (reduce-scatter backward autograd,
+    :class:`_AllGatherFullSequence`) then reassembles with
+    :func:`gdn_reassemble_full`. ``qkvzba`` is ``[s_local, b, C]``; returns
+    ``[s_full, b, C]``. Pass a precomputed host boundary list as ``cu_seqlens`` on
+    the hot path to avoid a per-layer device sync.
+    """
+    gathered = _AllGatherFullSequence.apply(qkvzba, cp_group)
+    return gdn_reassemble_full(gathered, cu_seqlens, cp_size)

@@ -3,6 +3,7 @@
 import abc
 import os
 import random
+import threading
 from datetime import timedelta
 
 import ray
@@ -12,10 +13,12 @@ import torch.distributed as dist
 import relax.utils.training.eval_config
 from relax.distributed.ray.ray_actor import RayActor
 from relax.utils import device as device_utils
-from relax.utils.device import ray_get_device_ids
+from relax.utils.device import device_module, ray_get_device_ids
 from relax.utils.distributed_utils import init_gloo_group
+from relax.utils.env import Envs
 from relax.utils.logging_utils import get_logger
 from relax.utils.memory_utils import clear_memory, print_memory
+from relax.utils.memory_utils import set_role as set_memory_role
 
 
 logger = get_logger(__name__)
@@ -54,13 +57,14 @@ class TrainRayActor(RayActor):
     def init(self, args, role, with_ref=False, with_opd_teacher=False):
         self.args = args
         self.role = role
+        set_memory_role(role)
         self.with_ref = with_ref
         self.with_opd_teacher = with_opd_teacher
 
         torch.serialization.add_safe_globals([relax.utils.training.eval_config.EvalDatasetConfig])
 
-        local_rank = int(os.environ.get("LOCAL_RANK", 0))
-        device_utils.set_device(f"{device_utils.get_device_name()}:{local_rank}")
+        local_rank = Envs.LOCAL_RANK
+        device_module.set_device(f"{device_utils.get_device_name()}:{local_rank}")
 
         backend = args.distributed_backend
 
@@ -73,8 +77,21 @@ class TrainRayActor(RayActor):
         args.rank = dist.get_rank()
         args.world_size = dist.get_world_size()
 
-        numa_local_rank = int(os.environ["RANK"]) % args.num_gpus_per_node
+        if args.train_backend == "fsdp_turbo":
+            # PLE n-gram sharing requires LOCAL_WORLD_SIZE for node-local /dev/shm collectives.
+            os.environ.setdefault("LOCAL_WORLD_SIZE", str(args.num_gpus_per_node))
+
+        numa_local_rank = Envs.RANK % args.num_gpus_per_node
         device_utils.set_numa_affinity(numa_local_rank)
+
+    def termination_probe(self) -> None:
+        """Never return normally; used to confirm force-killed actor exit.
+
+        The driver queues this behind ``init`` before calling ``ray.kill``. Its
+        ObjectRef must become terminal with ``RayActorError``; a successful
+        return would mean the actor survived cleanup and is unsafe to reuse.
+        """
+        threading.Event().wait()
 
     def clear_memory(self):
         print_memory("before TrainRayActor.clear_memory")

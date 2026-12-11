@@ -50,6 +50,7 @@ CKPT_ARGS=(
     --megatron-to-hf-mode bridge
     --save-interval 100
     --max-actor-ckpt-to-keep 1
+    --warm-hf-checkpoint-page-cache
 )
 
 ###############################################################################
@@ -198,6 +199,7 @@ RAY_RESOURCE_ARGS=(
     --max-staleness 0
     --num-data-storage-units 1
     --colocate
+    --use-direct-gpu-weight-sync
     --use-health-check
 )
 

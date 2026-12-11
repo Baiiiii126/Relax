@@ -15,10 +15,10 @@
 | ------------------- | ----------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
 | **GPU 布局**        | Actor 与 Rollout 分时复用同一组 GPU       | Actor / Rollout / ActorFwd / Reference 各自独立 GPU          | Actor 与 Rollout 独立 GPU；ref / actor_fwd / adv 复用 actor 的 GPU                    |
 | **数据流水线**      | TransferQueue，批同步                     | TransferQueue + StreamingDataLoader，完全流式                | TransferQueue + 子批次流式（`num-iters-per-train-update`）                            |
-| **权重同步**        | 进程内 tensor 拷贝                        | 通过 DCS（Checkpoint Engine）做 NCCL broadcast               | 同步的 `UpdateWeightFromTensor` 推给 rollout；ref/actor_fwd 走 TensorBackuper          |
+| **权重同步**        | 进程内 tensor 拷贝                        | 通过 DCS（Checkpoint Engine）做 NCCL broadcast               | 通过 DCS 做 NCCL broadcast 推给 rollout；ref/actor_fwd 走 TensorBackuper |
 | **Staleness**       | `max_staleness = 0`（严格 on-policy）     | 可配置 `max_staleness`                                       | 可配置 `max_staleness`                                                                 |
 | **部署的角色**      | `actor`, `critic`, `rollout`              | `actor`, `critic`, `rollout`, `advantages`, `reference`, `actor_fwd` | `actor`, `critic`, `rollout`（与 Colocate 相同；ref/actor_fwd 在 actor 内部）         |
-| **`--balance-data`**| 支持                                      | 不支持                                                       | **支持**（Hybrid 存在的核心原因之一）                                                 |
+| **DP token 均衡**   | 静态/序列长度路径通过 `--balance-data` 支持 | 动态 batch 自动做 DP token 均衡；`--balance-data` 可传入但无额外效果 | 动态 batch 自动做 DP token 均衡；静态/序列长度路径可使用 `--balance-data`              |
 
 ### 何时选择 Hybrid
 
@@ -26,7 +26,7 @@
 
 - 希望获得独立 rollout GPU 与流水线数据带来的吞吐收益，但
 - 模型较大，单独部署 ref / actor_fwd 服务会浪费 GPU，或者
-- 需要 `--balance-data`（DP 间均衡 micro-batch 切分），而纯 Fully Async 不支持此功能。
+- 希望 ref / actor_fwd 在 actor 本地完成，同时保留会自动做 DP token 均衡的流式动态 batch 路径。
 
 选择 **Fully Async**：拥有充足的 GPU 单独运行 ref / actor_fwd / advantages 服务，并希望在 step 之间做真正的并行流水线。
 
@@ -150,12 +150,19 @@ ______________________________________________________________________
 
 ### 常用可选参数
 
-| 参数                          | 说明                                                                                                    |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `--balance-data`              | Hybrid 模式下支持（纯 fully-async 下被拒绝）。启用后做 DP 间负载均衡。                                  |
-| `--num-data-storage-units`    | TransferQueue 存储 actor 的数量。                                                                       |
-| `--use-streaming-dataset`     | 从磁盘流式读取 prompts，而不是全量载入内存。                                                            |
-| `--ref-update-interval`       | 周期性地用最新 actor 权重刷新缓存的 ref 权重。                                                          |
+| 参数                                 | 说明                                                                                                                                          |
+| ------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--hybrid-weights-backuper-on-gpu`   | 把 DCS 推送读取的 `actor` 快照常驻 GPU（省每步 D2H+H2D 往返），代价是常驻一份模型显存；默认关闭（快照在锁页内存）              |
+| `--balance-data`                     | Hybrid 模式下可传入。启用 `--use-dynamic-batch-size` 时，DP token 均衡由流式 sampler 自动完成；在静态/序列长度路径上，该参数会启用 DP token 均衡。 |
+| `--num-data-storage-units`           | TransferQueue 存储 actor 的数量。                                                                                                             |
+| `--use-streaming-dataset`            | 从磁盘流式读取 prompts，而不是全量载入内存。                                                                                                  |
+| `--ref-update-interval`              | 周期性地用最新 actor 权重刷新缓存的 ref 权重。                                                                                                |
+
+::: warning
+Hybrid 模式与 `--disable-weights-backuper` 互斥（启动即报错）：DCS 推送读取 TensorBackuper 的解耦快照，Noop backuper 会让它读到不带 TP 属性的活模型 tensor，导致静默推错权重。多模态组合仍需按具体模型验证权重转换与 offload 生命周期；LoRA adapter 模式下弹性扩缩与崩溃恢复的组合不保证重建引擎重新挂载 Router。
+:::
+
+Hybrid 默认通过 DCS 同步权重，与 Fully Async 使用同一套同步机制。`--autoscaler-config` 只用于配置弹性扩缩容；YAML 中 `enabled: false` 关闭自动决策，仍可手动扩缩容。
 
 ### 默认值覆盖
 
@@ -165,8 +172,8 @@ ______________________________________________________________________
 - `compute_advantages_and_returns = True` —— actor 必须在本地计算 advantages
 - `fully_async = True`、`colocate = True` —— 由 `--hybrid` 推导得出
 
-::: warning
-如果你既想做流式数据流水线，又需要 `--balance-data`，必须使用 `--hybrid`。`--fully-async --balance-data`（不带 `--hybrid`）会在参数解析阶段被拒绝。
+::: tip
+Hybrid 和纯 fully async 在启用 `--use-dynamic-batch-size` 时都会使用 `StreamingTokenBudgetSampler`，因此动态 batch 路径会自动做 DP token 均衡。`--balance-data` 主要用于静态/序列长度均衡 batch；在动态 batch 路径上没有额外效果。
 :::
 
 ______________________________________________________________________
@@ -203,7 +210,7 @@ ray job submit --address="http://127.0.0.1:8265" \
 - 8 GPU 总量，actor 与 rollout 各占 4 张
 - `max-staleness 2` —— actor 可以消费比最新权重落后最多 2 个 step 的 rollout 输出
 - `num-iters-per-train-update 8` —— 每个全局 batch 在 forward 阶段被切分为 8 个子批次
-- `balance-data` —— 启用 DP 间负载均衡
+- `balance-data` —— 该脚本可传入；DP token 均衡由动态 batch 路径处理
 - 算法采用 GRPO，附带 `--use-kl-loss` 与 `--use-tis`（这些是算法参数，与 Hybrid 正交）
 
 ______________________________________________________________________
@@ -220,9 +227,9 @@ ______________________________________________________________________
 
 在认定为代码 bug 前，请先排查 rollout 侧日志及 partition 状态。
 
-### `--balance-data is not supported in pure fully-async mode`
+### 动态 batch 的 DP token 均衡
 
-你同时传入了 `--fully-async --balance-data`，但缺少 `--hybrid`。请去掉 `--balance-data`，或者改用 `--hybrid`（Hybrid 模式原生支持 DP 数据均衡）。
+同时启用 `--fully-async` 或 `--hybrid` 与 `--use-dynamic-batch-size` 时，DP token 均衡会通过 `StreamingTokenBudgetSampler` 自动完成。如果仍观察到 token 负载不均，请先检查 token 预算（`--max-tokens-per-gpu`）、DP size 和 streaming sampler 的 stall 日志，再调整执行模式。
 
 ### Rollout 长时间看到旧权重
 
@@ -237,7 +244,7 @@ ______________________________________________________________________
 
 Hybrid 模式计划推进的工作：
 
-- **接入 DCS 做权重同步** —— 用 Distributed Checkpoint Service 替换当前同步的 `UpdateWeightFromTensor` 路径，使权重向 rollout 广播能够与下一轮训练迭代重叠，消除每次 `train_hybrid` 结束时残留的同步阻塞。
+- ~~**接入 DCS 做权重同步**~~ —— 已作为 Hybrid 默认同步机制落地（见上方配置节）。DCS 后端让 Hybrid 直接复用 fully async 的弹性扩缩容链路（扩出的引擎注册 DCS 后随每步广播获得权重），见 [弹性 Rollout](./elastic-rollout.md)。后续将多模态模型纳入该后端，并评估推送与下一轮训练重叠的优化。
 - **将 `train_actor` 拆分为 `num_iters_per_train_update` 次训练迭代** —— 目前 `num_iters_per_train_update` 只对 forward 阶段做了切分，合并后的训练步仍然在整个全局 batch 上跑一次。下一步将训练步同样切成 `num_iters_per_train_update` 次，让优化器更新与 TransferQueue 数据消费形成流水线，并进一步压低训练侧峰值显存。
 
 相关文档：

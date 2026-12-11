@@ -46,6 +46,17 @@ def block_fp8(weight: torch.Tensor, block_size: list[int]) -> tuple[torch.Tensor
     return qweight, scale
 
 
+def dequantize_block_fp8(weight: torch.Tensor, scale: torch.Tensor, block_size: int = 128) -> torch.Tensor:
+    """Dequantize a validated block-scaled matrix to contiguous BF16."""
+    rows, cols = weight.shape
+    grid_rows, grid_cols = scale.shape
+    padded_rows, padded_cols = grid_rows * block_size, grid_cols * block_size
+    values = F.pad(weight.float(), (0, padded_cols - cols, 0, padded_rows - rows))
+    values = values.view(grid_rows, block_size, grid_cols, block_size)
+    values.mul_(scale.float()[:, None, :, None])
+    return values.view(padded_rows, padded_cols)[:rows, :cols].to(torch.bfloat16).contiguous()
+
+
 def channel_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     channel_max = torch.max(weight.abs(), dim=-1, keepdim=True)[0]
     scale = channel_max.to(torch.float32).clamp(min=1e-12) / FP8_MAX
@@ -160,10 +171,29 @@ def quantize_hf_tensor(
     strategy: str,
     block_size: list[int] | None = None,
     device: str | torch.device | None = None,
+    *,
+    expert_only: bool = False,
 ) -> tuple[dict[str, torch.Tensor], list[str]]:
     """Quantize one HF tensor and return its output tensors plus ignored
     modules."""
     q_weights: dict[str, torch.Tensor] = {}
+
+    # At TP8 the shared expert's 640-wide projection has 80-wide shards,
+    # too narrow for the inference loader's 128-wide HF weight blocks.
+    backbone_expert = name.startswith(("model.layers.", "model.language_model.layers.")) and (
+        ".mlp.experts." in name or (strategy != "block" and ".mlp.shared_expert." in name)
+    )
+    if expert_only and not backbone_expert:
+        if name.startswith("mtp."):
+            ignored = ["mtp"]
+        elif name.startswith("model.visual."):
+            ignored = ["model.visual"]
+        elif ".ple.ple_embedding.ngram_embedding.shard_" in name:
+            # The inference loader selects precision on the parent table.
+            ignored = [name.rsplit(".shard_", 1)[0]]
+        else:
+            ignored = [name[: -len(".weight")]] if name.endswith(".weight") else []
+        return {name: weight}, ignored
 
     is_fused_experts = name.endswith(".experts.gate_up_proj") or name.endswith(".experts.down_proj")
     if weight.dim() == 3 and is_fused_experts:

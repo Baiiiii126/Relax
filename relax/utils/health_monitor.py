@@ -1,8 +1,11 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import threading
+from collections.abc import Callable
 
 import ray
+from ray.actor import ActorHandle
+from ray.exceptions import ActorDiedError, RayActorError
 
 from relax.utils.logging_utils import get_logger
 
@@ -23,8 +26,9 @@ class RolloutHealthMonitor:
     - stop(): Stop the monitor thread completely (called during dispose)
     """
 
-    def __init__(self, engine_group, args):
+    def __init__(self, engine_group, args, on_actor_dead: Callable[[int, ActorHandle], None] | None = None):
         self._engine_group = engine_group
+        self._on_actor_dead = on_actor_dead
 
         self._thread = None
         self._stop_event = None
@@ -64,7 +68,7 @@ class RolloutHealthMonitor:
         logger.info("RolloutHealthMonitor started (in paused state).")
         return True
 
-    def stop(self) -> None:
+    def stop(self, timeout: float | None = None) -> None:
         """Stop the health monitor thread completely.
 
         Called during dispose.
@@ -78,10 +82,14 @@ class RolloutHealthMonitor:
         # Also clear pause to let the thread exit
         if self._pause_event:
             self._pause_event.clear()
-        timeout = self._check_timeout + self._check_interval + 5
+        self._is_checking_enabled = False
+        if timeout is None:
+            timeout = self._check_timeout + self._check_interval + 5
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
-            logger.warning("Rollout health monitor thread did not terminate within %.1fs", timeout)
+            if timeout > 0:
+                logger.warning("Rollout health monitor thread did not terminate within %.1fs", timeout)
+            return  # Keep its stop event and handle until the thread actually exits.
         else:
             logger.info("RolloutHealthMonitor stopped.")
 
@@ -110,7 +118,6 @@ class RolloutHealthMonitor:
             return
         logger.info("Resuming health monitor...")
         self._need_first_wait = True  # Need to wait after each resume
-        self._consecutive_failures.clear()  # Reset failure counts on resume
         self._pause_event.clear()
         self._is_checking_enabled = True
 
@@ -172,7 +179,24 @@ class RolloutHealthMonitor:
 
         try:
             ray.get(engine.health_generate.remote(timeout=self._check_timeout))
+        except RayActorError as e:
+            # Hard death: the whole rollout actor (or its node) is gone. The
+            # consecutive-failure counter can never recover from this, so bypass
+            # it and kill/rebuild immediately.
+            logger.error(
+                f"Health check failed for rollout engine {rollout_engine_id} "
+                f"(actor is dead). Killing actor immediately. Exception: {e}"
+            )
+            if isinstance(e, ActorDiedError) and self._on_actor_dead is not None:
+                self._on_actor_dead(rollout_engine_id, engine)
+                slot = rollout_engine_id * self._engine_group.nodes_per_engine
+                if self._engine_group.all_engines[slot] is not engine:
+                    return
+            self._kill_engine(rollout_engine_id=rollout_engine_id)
         except Exception as e:
+            # Soft failure: the actor is alive but the sglang subprocess is
+            # unreachable (RayTaskError wrapping ConnectionError/Timeout, etc.).
+            # Accumulate across resume windows until the threshold is hit.
             self._consecutive_failures[rollout_engine_id] = self._consecutive_failures.get(rollout_engine_id, 0) + 1
             failure_count = self._consecutive_failures[rollout_engine_id]
             if failure_count >= self._max_consecutive_failures:
@@ -189,6 +213,9 @@ class RolloutHealthMonitor:
                     f"will retry). Exception: {e}"
                 )
         else:
+            # Only a successful check clears the counter. This keeps "consecutive"
+            # literal (a single success rescues an intermittently slow engine) and
+            # prevents overload false-kills now that resume() no longer resets it.
             if self._consecutive_failures.get(rollout_engine_id, 0) > 0:
                 logger.info(
                     f"Health check recovered for rollout engine {rollout_engine_id} "
@@ -219,3 +246,6 @@ class RolloutHealthMonitor:
             else:
                 logger.info(f"Engine at index {i} is already None")
             self._engine_group.all_engines[i] = None
+        # Drop any stale failure count so a rebuilt engine reusing this slot
+        # starts from a clean slate instead of inheriting a near-threshold count.
+        self._consecutive_failures.pop(rollout_engine_id, None)

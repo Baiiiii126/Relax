@@ -1,7 +1,12 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import ast
+import math
+import os
+from argparse import Namespace
+from typing import Optional
 
+from megatron.core.optimizer import OptimizerConfig
 from megatron.training.arguments import parse_args as _megatron_parse_args
 from megatron.training.arguments import validate_args as _megatron_validate_args
 
@@ -15,11 +20,86 @@ from transformers import AutoConfig
 
 from relax.utils import device as device_utils
 from relax.utils.logging_utils import get_logger
+from relax.utils.model_source import ModelSource
 
 
 __all__ = ["validate_args", "megatron_parse_args", "set_default_megatron_args"]
 
 logger = get_logger(__name__)
+
+_FP16_OPTIMIZER_FALLBACKS = {
+    "initial_loss_scale": 32768.0,
+    "min_loss_scale": 1.0,
+    "use_precision_aware_optimizer": True,
+    "store_param_remainders": False,
+}
+_DYNAMIC_LOSS_SCALE_FIELDS = ("initial_loss_scale", "min_loss_scale")
+
+
+def _optimizer_option(name: str) -> str:
+    return f"--{name.replace('_', '-')}"
+
+
+def _format_optimizer_fallback(name: str, value: object) -> str:
+    option = _optimizer_option(name)
+    if isinstance(value, bool):
+        return option if value else f"--no-{option[2:]}"
+    return f"{option} {value!r}"
+
+
+def _validate_fp16_optimizer_args(args) -> None:
+    if getattr(args, "loss_scale", None) is None:
+        for name in _DYNAMIC_LOSS_SCALE_FIELDS:
+            value = getattr(args, name)
+            option = _optimizer_option(name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"{option} must be a finite number greater than 0, got {value!r}.")
+
+        if args.min_loss_scale > args.initial_loss_scale:
+            raise ValueError(
+                "--min-loss-scale must be less than or equal to --initial-loss-scale, "
+                f"got {args.min_loss_scale!r} > {args.initial_loss_scale!r}."
+            )
+
+    for name, fallback in _FP16_OPTIMIZER_FALLBACKS.items():
+        if not isinstance(fallback, bool):
+            continue
+        value = getattr(args, name)
+        if not isinstance(value, bool):
+            option = _optimizer_option(name)
+            raise ValueError(f"{option} must resolve to a boolean, got {value!r}.")
+
+
+def _resolve_optimizer_precision_args(args):
+    """Resolve precision optimizer arguments before Megatron validates them."""
+    native_defaults = None if args.fp16 else OptimizerConfig()
+    missing = []
+    for name, fp16_fallback in _FP16_OPTIMIZER_FALLBACKS.items():
+        if args.fp16 and getattr(args, "loss_scale", None) is not None and name in _DYNAMIC_LOSS_SCALE_FIELDS:
+            continue
+        if getattr(args, name, None) is None:
+            fallback = fp16_fallback if args.fp16 else getattr(native_defaults, name)
+            setattr(args, name, fallback)
+            if args.fp16:
+                missing.append(name)
+
+    if not args.fp16:
+        return args
+
+    _validate_fp16_optimizer_args(args)
+    if missing:
+        fallback_text = ", ".join(_format_optimizer_fallback(name, getattr(args, name)) for name in missing)
+        logger.warning(
+            "FP16 optimizer options were not explicitly configured; using Relax compatibility fallbacks: %s. "
+            "Pass the active FP16 optimizer options explicitly to silence this warning.",
+            fallback_text,
+        )
+    return args
 
 
 def _validate_dynamic_context_parallel(args):
@@ -50,30 +130,128 @@ def _validate_dynamic_context_parallel(args):
     args.max_seqlen_per_dp_cp_rank = args.max_tokens_per_gpu
 
 
+def _validate_linear_cp_mode(args: Namespace, config: Optional[object] = None) -> None:
+    """Validate the mode name, then GDN-specific flags once the model is known.
+
+    Geometry-dependent rejections (e.g. explicit `headwise` on heads not
+    divisible by `tp*max_cp`) can only be checked once the real GDN head counts
+    are known, which happens in MCore's `TransformerConfig.__post_init__` gate
+    -- not here. Bridge calls this again with the provider's actual config.
+    """
+    model_config = config if config is not None else args
+    mode = getattr(model_config, "linear_cp_mode", "chunkwise")
+    allowed_modes = {"headwise", "chunkwise", "all_gather"}
+    if (mode is not None or config is not None) and mode not in allowed_modes:
+        raise ValueError(
+            f"--linear-cp-mode must be one of {sorted(allowed_modes)!r}; got {mode!r}. Resolve 'auto' before construction."
+        )
+
+    # Bridge determines the attention variant from the HF checkpoint. The default
+    # linear_cp_mode on an ordinary-attention model does not make it a GDN model.
+    if getattr(model_config, "experimental_attention_variant", None) not in {"gated_delta_net", "gdn"}:
+        return
+
+    cp_may_exceed_one = (
+        getattr(args, "dynamic_context_parallel", False) or getattr(model_config, "context_parallel_size", 1) > 1
+    )
+    if cp_may_exceed_one and getattr(args, "allgather_cp", False):
+        raise ValueError(
+            "GDN CP requires zig-zag THD packing in every linear_cp_mode; --allgather-cp uses "
+            "contiguous per-rank packing and is incompatible with GDN CP>1. --allgather-cp is a "
+            "data/attention packing flag, separate from --linear-cp-mode=all_gather."
+        )
+
+    if mode == "chunkwise" and cp_may_exceed_one and getattr(model_config, "deterministic_mode", False):
+        raise ValueError(
+            "--linear-cp-mode=chunkwise does not support --deterministic-mode while CP>1 may occur: "
+            "the deterministic torch reference path only accepts cp_context=None. "
+            "Packed GDN inputs also do not support deterministic mode in the other CP modes."
+        )
+
+
+def _validate_qwen38_sft_mok_packing(args: Namespace) -> None:
+    if not args.qwen38_sft_mok_packing:
+        return
+    from relax.utils.data.packing import padded_document_length, vl_cp_document_alignment
+
+    recipe = args.fp8_recipe
+    cp = args.context_parallel_size
+    if not (
+        args.loss_type == "sft"
+        and args.task_type == "causal_lm"
+        and args.colocate
+        and not args.fully_async
+        and not args.hybrid
+        and args.use_dynamic_batch_size
+        and not args.dynamic_context_parallel
+        and not args.allgather_cp
+        and args.qkv_format == "thd"
+        and args.tensor_model_parallel_size == args.pipeline_model_parallel_size == 1
+        and cp > 1
+        and args.moe_megakernel_backend == "mok"
+        and args.fp8
+        and getattr(recipe, "value", recipe) == "mxfp8"
+    ):
+        raise ValueError(
+            "--qwen38-sft-mok-packing requires colocated MoK MXFP8 SFT with dynamic batching, "
+            "THD zigzag packing, TP1/PP1 and a fixed CP size greater than one"
+        )
+    config = args.moe_megakernel_backend_config
+    capacity = config.get("fixed_num_local_tokens") if isinstance(config, dict) else None
+    alignment = vl_cp_document_alignment(args, 1, cp)
+    # Single documents may exceed the microbatch budget (notably at 1M).
+    max_singleton_local_tokens = padded_document_length(args.seq_length, alignment) // cp
+    required = max(512, args.max_tokens_per_gpu, max_singleton_local_tokens)
+    if not isinstance(capacity, int) or capacity % 256 or capacity < required:
+        raise ValueError(
+            f"fixed_num_local_tokens must be a multiple of 256 and at least {required} "
+            "to hold a packed microbatch or a full-length singleton on every MoK rank"
+        )
+
+
 def validate_args(args):
     """Run megatron's own validate_args plus slime-specific megatron
     validations."""
 
+    if getattr(args, "use_megatron_fsdp", False):
+        # Generic launchers use 1 for DDP. MCore checks the driver before Ray starts training actors.
+        key = "CUDA_DEVICE_MAX_CONNECTIONS"
+        inherited = os.environ.get(key)
+        default = "32" if inherited in (None, "1") else inherited
+        connections = str(args.train_env_vars.get(key, default))
+        os.environ[key] = connections
+        args.train_env_vars[key] = connections
+
     if getattr(args, "dynamic_context_parallel", False):
         _validate_dynamic_context_parallel(args)
 
-    if not device_utils.is_available():
-        from unittest.mock import patch
+    epoch_intervals = {
+        name: "epoch" for name in ("save_interval", "eval_interval") if getattr(args, name, None) == "epoch"
+    }
+    # Megatron validates numeric intervals, but Relax owns the training loop.
+    for name in epoch_intervals:
+        setattr(args, name, 1)
+    try:
+        if not device_utils.is_available():
+            from unittest.mock import patch
 
-        class _DeviceProperty:
-            major = 9
-            minor = 0
+            class _DeviceProperty:
+                major = 9
+                minor = 0
 
-        # Megatron internally calls torch.cuda.get_device_properties / get_device_capability.
-        # When no real device is available, device_utils.get_device_name() returns "cpu",
-        # so we must patch torch.cuda specifically — that's what Megatron actually invokes.
-        with (
-            patch("torch.cuda.get_device_properties", return_value=_DeviceProperty()),
-            patch("torch.cuda.get_device_capability", return_value=(9, 0)),
-        ):
+            # Megatron internally calls torch.cuda.get_device_properties / get_device_capability.
+            # When no real device is available, device_utils.get_device_name() returns "cpu",
+            # so we must patch torch.cuda specifically — that's what Megatron actually invokes.
+            with (
+                patch("torch.cuda.get_device_properties", return_value=_DeviceProperty()),
+                patch("torch.cuda.get_device_capability", return_value=(9, 0)),
+            ):
+                _megatron_validate_args(args)
+        else:
             _megatron_validate_args(args)
-    else:
-        _megatron_validate_args(args)
+    finally:
+        for name, interval in epoch_intervals.items():
+            setattr(args, name, interval)
 
     # always use varlen
     args.variable_seq_lengths = True
@@ -90,12 +268,8 @@ def validate_args(args):
             "pipeline_model_parallel_size is 1."
         )
 
-    # Megatron-Bridge requires --calculate-per-token-loss when context parallelism is enabled.
-    # See https://github.com/NVIDIA-NeMo/Megatron-Bridge
-    if args.context_parallel_size > 1 or getattr(args, "dynamic_context_parallel", False):
-        assert args.calculate_per_token_loss, (
-            "--calculate-per-token-loss must be set when context_parallel_size > 1 or dynamic_context_parallel is enabled (required by Megatron-Bridge)."
-        )
+    _validate_linear_cp_mode(args)
+    _validate_qwen38_sft_mok_packing(args)
     return args
 
 
@@ -186,10 +360,11 @@ def _hf_validate_args(args, hf_config):
 
 
 def _set_default_megatron_args(args):
-    # always use zero optimizer
-    args.use_distributed_optimizer = True
+    # Megatron DistributedOptimizer supports Adam, but not SGD.
+    args.use_distributed_optimizer = getattr(args, "optimizer", "adam") != "sgd"
     # TODO: maybe change this after megatron has good fp8 support
     args.bf16 = not args.fp16
+    _resolve_optimizer_precision_args(args)
     # placeholders
     if args.seq_length is None:
         args.seq_length = 4096
@@ -226,7 +401,7 @@ def _derive_cluster_args_from_resource(args):
     if args.resource is None:
         return
 
-    num_gpus_per_node = getattr(args, "num_gpus_per_node", 8)
+    num_gpus_per_node = args.num_gpus_per_node
 
     # --- actor ---
     if "actor" in args.resource:
@@ -267,14 +442,24 @@ def _derive_cluster_args_from_resource(args):
     # --- genrm ---
     if "genrm" in args.resource:
         _, genrm_total_gpus = args.resource["genrm"]
-        if getattr(args, "genrm_num_gpus", 1) == 1 and genrm_total_gpus != 1:
+        if args.genrm_num_gpus == 1 and genrm_total_gpus != 1:
             args.genrm_num_gpus = genrm_total_gpus
             logger.info(f"Derived genrm_num_gpus={args.genrm_num_gpus} from --resource")
 
 
-def megatron_parse_args(extra_args_provider, skip_hf_validate=False):
+def megatron_parse_args(
+    extra_args_provider,
+    skip_hf_validate: bool = False,
+    model_source: Optional[ModelSource] = None,
+):
     """Parse megatron args, validate HF config, and set defaults."""
     args = _megatron_parse_args(extra_args_provider=extra_args_provider, ignore_unknown_args=True)
+
+    if model_source is not None:
+        # Keep the CLI path so node-local materialization can remap other
+        # arguments that explicitly referenced the same model.
+        args._model_source_original_hf_checkpoint = args.hf_checkpoint
+        args.hf_checkpoint = model_source.uri
 
     if args.hf_checkpoint and not skip_hf_validate:
         hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)

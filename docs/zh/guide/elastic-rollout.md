@@ -15,13 +15,16 @@
 
 ### 前置条件
 
-- 训练必须使用 **全异步模式（Fully Async）**，即启动参数中包含 `--fully-async`
+- 训练使用 **全异步模式（Fully Async，`--fully-async`）** 或 **Hybrid 模式（`--hybrid`）**；Hybrid 模式默认使用 DCS，让每步权重经 DCS 广播覆盖扩出的引擎
 - Rollout 引擎使用 **SGLang** 作为推理后端
 - 训练后端使用 **Megatron**
 
 ::: tip
-弹性扩缩容仅在全异步模式下可用。在全异步模式中，Rollout 独占 GPU 资源并作为独立服务运行，天然适合弹性扩缩。关于全异步模式的更多信息，请参阅 [全异步训练流水线](./fully-async-training.md)。
+弹性扩缩容在全异步模式与 Hybrid 模式（DCS 权重同步后端）下可用。这两种模式中，Rollout 独占 GPU 资源并作为独立服务运行，天然适合弹性扩缩；扩出的引擎注册到 DCS 后，随每步广播自动获得最新权重。关于全异步模式的更多信息，请参阅 [全异步训练流水线](./fully-async-training.md)；Hybrid 模式请参阅 [Hybrid 训练](./hybrid-training.md)。
 :::
+
+如需可直接运行的 Qwen3-4B 配置，以及基于 Autoscaler 的扩缩容和外部优雅抢占
+要求，请参阅[弹性 Rollout recipe](../examples/elastic-rollout.md)。
 
 ______________________________________________________________________
 
@@ -270,6 +273,33 @@ Direct Sync 期间会设置 `_is_weight_updating = True`，阻止并发的权重
 权重同步失败时，scaled-out 引擎将使用旧权重处理请求。如果对权重一致性要求严格，可以在 Router 中先标记为不健康，权重同步完成后再标记为健康。
 :::
 
+### 权重同步预检查（precheck）
+
+扩容权重同步前，Relax 会先跑一次独立的 NCCL 预检查，在不影响 seed engine 的前提下确认新引擎能与 seed 建立兼容的 NCCL 通信域。预检查失败即 **fail-closed**：扩容请求被拒、新引擎不接收权重、不进入业务——避免将有问题的引擎接入 Router 后，才在权重同步阶段导致整组 NCCL 通信域失败、引发全局重启回 step 0。
+
+#### 两阶段流程
+
+| 阶段 | 做什么 | 成本 | 失败类别 |
+| --- | --- | --- | --- |
+| Stage 1 · env 指纹 | 比较 seed 与新引擎的 NCCL 传输 env（一次 RPC，无 NCCL、无子进程） | 极低 | `NCCL_PRECHECK_TRANSPORT_MISMATCH` |
+| Stage 2 · NCCL 探针 | 在新引擎节点拉起独立子进程跑一次 all_reduce，复用该引擎的 GPU / Python / NCCL env | 几十秒 + 一个 CUDA context | `PROBE_FAILED` / `INSUFFICIENT_GPU_MEMORY` / `TIMEOUT` 等 |
+
+只有 Stage 1 通过才会跑 Stage 2；Stage 2 失败同样 fail-closed。探针走独立子进程，不碰 seed engine 的 ModelRunner 通信域，失败也不污染既有引擎。
+
+#### 主开关
+
+| 开关 | 默认 | 说明 |
+| --- | --- | --- |
+| `--scale-weight-sync-precheck` / `--no-scale-weight-sync-precheck` | **开（opt-out）** | 启/关整个预检查。默认开；仅在确信 seed 与新引擎环境完全一致、且想省掉 Stage 2 探针时间时关闭。关闭即放弃 fail-closed 保护，扩容将直接进入权重同步。 |
+
+#### 传输环境一致性要求
+
+Stage 1 会比较 seed 与新引擎的 NCCL 传输环境变量，因此**新引擎必须与 seed engine 保持一致的 NCCL 传输环境**，尤其是 `NCCL_IB_DISABLE`、`NCCL_SOCKET_IFNAME`、`NCCL_IB_HCA`、`NCCL_IB_GID_INDEX`。其中 `NCCL_IB_DISABLE` 一边启用 IB、一边禁用（未设置 / `"0"` / `"false"` 视为启用；`"1"` / `"true"` 视为禁用）会直接硬拒 `nccl_ib_disable_mismatch`，不进入 Stage 2 探针。
+
+#### GPU 显存门槛
+
+Stage 2 探针需要在新引擎 GPU 上建一个额外 CUDA context + 少量 NCCL buffer（几百 MB）。SGLang 默认预留 85–90% 显存，健康引擎空闲显存常不足 2 GiB。预检查设有一个现实下限（默认 512 MiB，可经 `RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MIN_FREE_BYTES` 调整），低于该值返回 `INSUFFICIENT_GPU_MEMORY` 并 fail-closed，避免探针 OOM 干扰在跑的 ModelRunner。预检查相关 env 见 [配置参考 · Precheck 环境变量](./configuration.md#precheck-环境变量)。
+
 ______________________________________________________________________
 
 ## 缩容（Scale-In）
@@ -420,7 +450,7 @@ ______________________________________________________________________
 | 参数                          | 类型  | 默认值 | 说明                                                   |
 | ----------------------------- | ----- | ------ | ------------------------------------------------------ |
 | `--scale-in-drain-timeout`    | float | `30`   | 流量排空超时（秒），超时后强制中止在途请求             |
-| `--scale-in-shutdown-timeout` | float | `20`   | 引擎优雅关闭超时（秒），超时后使用 `ray.kill` 强制终止 |
+| `--scale-in-shutdown-timeout` | float | `30`   | 引擎优雅关闭超时（秒），超时后使用 `ray.kill` 强制终止 |
 
 ### 配置示例
 
@@ -654,6 +684,10 @@ delta = min(max(usage_delta, queue_delta, 1), 4)
 | `scale_in_cooldown_secs`  | 300s   | 缩容后等待时间   |
 | `condition_window_secs`   | 60s    | 条件历史时间窗口 |
 
+条件必须持续满足 `condition_duration_secs`。指标缺失、覆盖率不足或观测间隔超过两倍评估周期时，持续时间会重置。
+扩容通过 `min_coverage_scale_out` 允许部分指标覆盖；缩容使用更严格的 `min_coverage_scale_in`，避免在部分引擎指标
+缺失时错误移除容量。Prometheus 直方图分位数落入 `+Inf` bucket 时按高延迟处理。
+
 ### 配置参数
 
 #### 启用 Autoscaler
@@ -666,6 +700,41 @@ ray job submit -- python3 relax/entrypoints/train.py \
     --autoscaler-config relax/utils/autoscaler/autoscaler.yaml \
     ... # 其他训练参数
 ```
+
+#### 基线节点组亲和性
+
+启用 autoscaler 配置后，Relax 会将 actor、critic、reference、rollout-seed 和 colocate 的基线 placement group
+固定到初始节点组。节点组前缀由 `RELAX_INITIAL_NODE_GROUP` 设置，默认为
+`stable`；集群必须发布对应的 `<prefix>_gpu` 和 `<prefix>_cpu` Ray 自定义资源。例如设置
+`RELAX_INITIAL_NODE_GROUP=baseline` 时，需要提供 `baseline_gpu` 和 `baseline_cpu`。任一标记资源不可用时
+Relax 会快速失败；没有标记资源的集群可通过 `--no-enable-affinity` 关闭该约束。
+
+#### 扩容节点组亲和性
+
+此约束仅适用于启动时启用了 autoscaler 配置的任务中，由 Ray-native rollout 扩容新建的 PG。
+启用基线亲和性且未设置 `RELAX_ELASTIC_NODE_GROUP` 时，这些新 PG 的每个 bundle 会额外请求 `elastic_gpu: 1`。
+为 `RELAX_ELASTIC_NODE_GROUP` 指定非空前缀后，即使关闭基线亲和性也能定向扩容。
+目标组需在 Ray 的 Worker Group 配置中声明对应的 `<prefix>_gpu`，从 0 个副本起扩时也需要声明。
+初始化和已存在的 PG 保持原有资源请求。
+节点组的可用性、稳定性和抢占策略由 Ray 集群、Kubernetes 配置或外部资源平台保障。
+
+如果集群只声明了基线标记，可以显式将 `RELAX_ELASTIC_NODE_GROUP` 设为空字符串。扩容会请求通用 GPU 和 CPU，
+基线继续按既有亲和性配置调度。
+
+直接用 Ray Jobs 提交时，通过 `env_vars` 将前缀传给远程 driver。以下示例选择 `overflow_gpu`。使用通用扩容时，
+将 `"overflow"` 改为 `""`。
+
+```bash
+ray job submit \
+    --runtime-env-json '{"env_vars":{"RELAX_ELASTIC_NODE_GROUP":"overflow","RAY_OVERRIDE_JOB_RUNTIME_ENV":"1"}}' \
+    -- python3 relax/entrypoints/train.py \
+    --fully-async \
+    --autoscaler-config relax/utils/autoscaler/autoscaler.yaml \
+    ... # 其他训练参数
+```
+
+Relax 会把同一个变量传给 Worker，`RAY_OVERRIDE_JOB_RUNTIME_ENV=1` 允许 Ray 合并 Job 和 driver 的 runtime env。
+仓库的 `scripts/entrypoint/ray-job.sh` 会设置该选项并转发这个 shell 变量，包括显式设置的空值。
 
 #### 配置文件格式
 

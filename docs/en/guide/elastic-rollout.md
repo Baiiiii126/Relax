@@ -15,13 +15,17 @@
 
 ### Prerequisites
 
-- Training must use **Fully Async mode**, i.e., the `--fully-async` flag is set
+- Training uses **Fully Async mode (`--fully-async`)** or **Hybrid mode (`--hybrid`)**; Hybrid mode uses DCS by default, so that every weight update reaches scaled-out engines through the DCS broadcast
 - Rollout engines use **SGLang** as the inference backend
 - Training backend uses **Megatron**
 
 ::: tip
-Elastic scaling is only available in Fully Async mode. In this mode, Rollout occupies dedicated GPU resources and runs as an independent service, making it naturally suited for elastic scaling. For more information about Fully Async mode, see [Fully Async Training Pipeline](./fully-async-training.md).
+Elastic scaling is available in Fully Async mode and in Hybrid mode (with the DCS weight-sync backend). In these modes, Rollout occupies dedicated GPU resources and runs as an independent service, making it naturally suited for elastic scaling; engines added by scale-out register with DCS and then receive the latest weights on every broadcast. For more information about Fully Async mode, see [Fully Async Training Pipeline](./fully-async-training.md); for Hybrid mode, see [Hybrid Training](./hybrid-training.md).
 :::
+
+For a runnable Qwen3-4B setup with Autoscaler-based scaling and external
+graceful-eviction requirements, see the
+[Elastic Rollout recipe](../examples/elastic-rollout.md).
 
 ______________________________________________________________________
 
@@ -291,6 +295,33 @@ During Direct Sync, `_is_weight_updating = True` is set to prevent concurrent we
 When weight sync fails, scaled-out engines will serve requests with stale weights. If strict weight consistency is required, you can mark them as unhealthy in the Router first, then mark them healthy after sync completes.
 :::
 
+### Weight Sync Precheck
+
+Before scale-out weight sync, Relax runs an independent NCCL precheck that confirms a new engine can form a compatible NCCL communication domain with the seed engine, without touching the seed. A precheck failure is **fail-closed**: the scale-out request is rejected, the new engine receives no weights and is not admitted to business — avoiding placing a faulty engine in the router only to cause the whole NCCL group to fail during weight sync and force a global restart back to step 0.
+
+#### Two-Stage Flow
+
+| Stage | What it does | Cost | Failure category |
+| --- | --- | --- | --- |
+| Stage 1 · env fingerprint | Compares seed vs. new-engine NCCL transport env (one RPC, no NCCL, no subprocess) | Negligible | `NCCL_PRECHECK_TRANSPORT_MISMATCH` |
+| Stage 2 · NCCL probe | Launches an independent subprocess on the new engine's node to run one all_reduce, reusing that engine's GPU / Python / NCCL env | Tens of seconds + one CUDA context | `PROBE_FAILED` / `INSUFFICIENT_GPU_MEMORY` / `TIMEOUT`, etc. |
+
+Stage 2 only runs if Stage 1 passes; a Stage 2 failure is also fail-closed. The probe runs in an independent subprocess and never touches the seed engine's ModelRunner groups, so a failure does not pollute existing engines.
+
+#### Master Switch
+
+| Switch | Default | Description |
+| --- | --- | --- |
+| `--scale-weight-sync-precheck` / `--no-scale-weight-sync-precheck` | **On (opt-out)** | Enable/disable the whole precheck. On by default; disable only when you are certain seed and new-engine environments are identical and want to skip the Stage 2 probe time. Disabling drops the fail-closed protection — scale-out proceeds straight into weight sync. |
+
+#### Transport Env Consistency
+
+Stage 1 compares the seed and new-engine NCCL transport env, so a **new engine must keep its NCCL transport env consistent with the seed engine**, especially `NCCL_IB_DISABLE`, `NCCL_SOCKET_IFNAME`, `NCCL_IB_HCA`, and `NCCL_IB_GID_INDEX`. A mismatch on `NCCL_IB_DISABLE` — IB enabled on one side and disabled on the other (unset / `"0"` / `"false"` counts as enabled; `"1"` / `"true"` as disabled) — is hard-rejected as `nccl_ib_disable_mismatch` and Stage 2 is not run.
+
+#### GPU Memory Floor
+
+The Stage 2 probe needs an extra CUDA context plus small NCCL buffers (a few hundred MB) on the new engine's GPU. SGLang reserves 85–90% of VRAM by default, so a healthy engine often has less than 2 GiB free. The precheck enforces a realistic floor (default 512 MiB, tunable via `RELAX_SCALE_WEIGHT_SYNC_PRECHECK_MIN_FREE_BYTES`); below it, the probe returns `INSUFFICIENT_GPU_MEMORY` and fails closed, avoiding probe OOM that would disturb the running ModelRunner. See [Configuration · Precheck env vars](./configuration.md#precheck-env-vars).
+
 ______________________________________________________________________
 
 ## Scale-In
@@ -441,7 +472,7 @@ ______________________________________________________________________
 | Parameter                     | Type  | Default | Description                                                                       |
 | ----------------------------- | ----- | ------- | --------------------------------------------------------------------------------- |
 | `--scale-in-drain-timeout`    | float | `30`    | Drain timeout (seconds) — force-abort in-flight requests after this duration      |
-| `--scale-in-shutdown-timeout` | float | `20`    | Graceful engine shutdown timeout (seconds) — falls back to `ray.kill` if exceeded |
+| `--scale-in-shutdown-timeout` | float | `30`    | Graceful engine shutdown timeout (seconds) — falls back to `ray.kill` if exceeded |
 
 ### Configuration Example
 
@@ -675,6 +706,11 @@ Scale-in is triggered only when **ALL** conditions are met:
 | `scale_in_cooldown_secs`  | 300s    | Wait after scale-in before next operation  |
 | `condition_window_secs`   | 60s     | Time window for condition history          |
 
+Conditions must remain satisfied for `condition_duration_secs`. Missing metrics, insufficient coverage, or an
+observation gap longer than twice the evaluation interval resets the duration. Scale-out permits partial coverage
+through `min_coverage_scale_out`; scale-in uses the stricter `min_coverage_scale_in` because removing capacity with
+missing engine metrics is unsafe. A histogram quantile in the Prometheus `+Inf` bucket is treated as high latency.
+
 ### Configuration
 
 #### Enable Autoscaler
@@ -687,6 +723,44 @@ ray job submit -- python3 relax/entrypoints/train.py \
     --autoscaler-config relax/utils/autoscaler/autoscaler.yaml \
     ... # other training arguments
 ```
+
+#### Baseline Node-Group Affinity
+
+When the autoscaler configuration is enabled, Relax pins baseline actor, critic, reference, rollout-seed, and
+colocated placement groups to the initial node group. The node-group prefix
+comes from `RELAX_INITIAL_NODE_GROUP` and defaults to `stable`; the cluster must publish matching `<prefix>_gpu` and
+`<prefix>_cpu` Ray custom resources. For example, `RELAX_INITIAL_NODE_GROUP=baseline` requires `baseline_gpu` and
+`baseline_cpu`. Relax fails fast if either marker is unavailable. Use `--no-enable-affinity` to disable this
+constraint on clusters without marker resources.
+
+#### Scale-Out Node-Group Affinity
+
+This constraint applies only to placement groups created by Ray-native rollout scale-out in jobs launched with an
+enabled autoscaler config. With baseline affinity enabled and `RELAX_ELASTIC_NODE_GROUP` unset, each bundle in
+these new groups also requests `elastic_gpu: 1`. A nonempty `RELAX_ELASTIC_NODE_GROUP` selects a prefix even when
+baseline affinity is disabled. The target Ray Worker Group must declare `<prefix>_gpu` in its configuration,
+including when it starts with zero replicas. Initial and existing placement groups retain their original resource
+requests. The Ray cluster, Kubernetes setup, or resource platform enforces worker-group availability and preemption
+policy.
+
+For clusters that publish only the baseline markers, explicitly set `RELAX_ELASTIC_NODE_GROUP` to an empty string.
+Scale-out then requests generic GPU and CPU resources while baseline affinity continues to apply.
+
+When submitting directly with Ray Jobs, pass the prefix to the remote driver in `env_vars`. This example selects
+`overflow_gpu`. Use `""` instead of `"overflow"` for generic scale-out.
+
+```bash
+ray job submit \
+    --runtime-env-json '{"env_vars":{"RELAX_ELASTIC_NODE_GROUP":"overflow","RAY_OVERRIDE_JOB_RUNTIME_ENV":"1"}}' \
+    -- python3 relax/entrypoints/train.py \
+    --fully-async \
+    --autoscaler-config relax/utils/autoscaler/autoscaler.yaml \
+    ... # other training arguments
+```
+
+`RAY_OVERRIDE_JOB_RUNTIME_ENV=1` lets Ray merge the job and driver runtime environments when Relax forwards
+the same variable to workers. The repository launcher `scripts/entrypoint/ray-job.sh` sets this flag and forwards
+the shell variable, including an explicitly empty value.
 
 #### Configuration File Format
 
